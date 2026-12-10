@@ -72,7 +72,8 @@ export function startDevice(name, args, site, { stdin = "ignore", bin = QRTX, en
     proc.stderr.on("data", (d) => {
       dev.stderr += d;
       if (process.env.VERBOSE) process.stderr.write(`[${name}] ${d}`);
-      const m = dev.stderr.match(/(https?:\/\/\S+#Q1\S+)/);
+      // up to the blank line that ends it, so that the --connect hints are there too
+      const m = dev.stderr.match(/(https?:\/\/\S+#Q1\S+)\n(?:.+\n)*\n/);
       if (m && !dev.url) {
         dev.url = m[1];
         dev.qr = parseTerminalQr(dev.stderr);
