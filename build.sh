@@ -6,6 +6,7 @@
 #   ./build.sh bin [TARGET...]  qrtx binaries        -> site/dl/*.gz + SHA256SUMS
 #   ./build.sh scripts          site/{run,install,send,recv,ssh,sshd} from scripts/qrtx.sh
 #   ./build.sh checksums        regenerate site/dl/SHA256SUMS
+#   ./build.sh stamp            version the page's asset URLs, so caches can't mix releases
 #   ./build.sh serve [PORT]     serve ./site locally (default 8000)
 #   ./build.sh test             end-to-end test with headless chromium
 #
@@ -109,6 +110,14 @@ scripts() {
     done
 }
 
+stamp() {
+    local files=(site/index.html site/app.js) v
+    # the same content always gets the same version, whatever it was stamped with before
+    v=$(cat "${files[@]}" site/style.css site/zip.js site/pkg/* | LC_ALL=C perl -pe 's/\?v=\w+/?v=dev/g' | sha256 | cut -c1-12)
+    say "stamping the page as $v"
+    LC_ALL=C perl -pi -e "s/\\?v=\\w+/?v=$v/g" "${files[@]}"
+}
+
 serve() {
     local port="${1:-8000}"
     say "serving ./site on http://localhost:$port (QRTX_SITE=http://localhost:$port/ qrtx ...)"
@@ -128,8 +137,9 @@ case "$cmd" in
     bin) bin "$@" ;;
     scripts) scripts ;;
     checksums) checksums ;;
+    stamp) stamp ;;
     serve) serve "$@" ;;
     test) test_e2e ;;
-    all) scripts && web && bin ;;
-    *) sed -n '2,13p' "$0" >&2; exit 1 ;;
+    all) scripts && web && stamp && bin ;;
+    *) sed -n '2,14p' "$0" >&2; exit 1 ;;
 esac

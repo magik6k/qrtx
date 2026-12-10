@@ -660,7 +660,7 @@ async function shownCode(chrome) {
     const ctx = Object.assign(document.createElement("canvas"), { width: 400, height: 400 }).getContext("2d");
     ctx.drawImage(img, 0, 0);
     const rgba = ctx.getImageData(0, 0, 400, 400).data;
-    const { decodeQr } = await import("./pkg/qrtx_web.js");
+    const { decodeQr } = await import(document.querySelector("link[rel=modulepreload]").href);
     const decoded = decodeQr(Uint8Array.from({ length: 160000 }, (_, i) => rgba[4 * i]), 400, 400);
     const { url, ticket } = window.qrtx.state.code;
     return JSON.stringify({ url, ticket, decoded });
@@ -780,7 +780,51 @@ async function webWebScenario(site) {
   log("ok: scanned one browser, typed text, sent it there");
 }
 
+async function updateScenario() {
+  log("== a page cached before a deploy, with one of its files fetched after it");
+  const read = (f) => readFileSync(path.join(SITE, f));
+  const names = ["index.html", "app.js", "style.css", "zip.js", "pkg/qrtx_web.js", "pkg/qrtx_web_bg.wasm"];
+  // two releases whose wasm and js only work with their own counterpart
+  const release = (v, importPrefix) => Object.fromEntries(names.map((f) => [f, Buffer.from(
+    read(f).toString("latin1").replaceAll(/\?v=\w+/g, `?v=${v}`).replaceAll("__wbg_", importPrefix), "latin1")]));
+  const before = release("before", "__wbx_"), after = release("after", "__wbg_");
+  for (const evicted of ["pkg/qrtx_web_bg.wasm", "pkg/qrtx_web.js", "app.js"]) {
+    let current = before, requests = [];
+    const server = http.createServer((req, res) => {
+      const f = new URL(req.url, "http://x").pathname.slice(1) || "index.html";
+      requests.push(f);
+      if (!current[f]) return res.writeHead(404).end();
+      const cache = current === before && f === evicted ? "no-store" : "max-age=600";
+      res.writeHead(200, { "content-type": MIME[path.extname(f)], "cache-control": cache }).end(current[f]);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    cleanups.push(() => server.close());
+    const site = `http://127.0.0.1:${server.address().port}/`;
+    const chrome = await startChrome(null);
+    const ready = (v) => withTimeout((async () => {
+      const js = `document.querySelector("script[src]")?.src.endsWith("?v=${v}") && document.querySelector("#diag-log").textContent.includes("our endpoint")`;
+      while (!(await chrome.evaluate(js).catch(() => false))) await sleep(100);
+    })(), 20_000, `release "${v}" to run (${evicted} evicted)`);
+    await chrome.send("Page.navigate", { url: site });
+    await ready("before");
+    current = after;
+    requests = [];
+    await chrome.send("Page.navigate", { url: "about:blank" });
+    // as if a code was scanned: the ticket has to survive
+    const device = await startDevice("e2e-update", ["recv"], site);
+    await chrome.send("Page.navigate", { url: device.url });
+    await ready("after");
+    if (requests[0] !== evicted) throw new Error(`expected the cached page to ask for ${evicted} only, got ${requests}`);
+    await withTimeout((async () => { while ((await chrome.evaluate("window.qrtx.state.slots[0].status")) !== "ok") await sleep(100); })(), 30_000, "the scanned device to be verified");
+    if ((await chrome.evaluate("location.hash")) !== "") throw new Error("the ticket stayed in the address bar");
+    chrome.close();
+    device.proc.kill("SIGINT");
+    log(`ok: new ${evicted} in an old page: refreshed itself, ticket kept`);
+  }
+}
+
 const scenarios = {
+  update: updateScenario,
   "web-send": webSendScenario, "web-recv": webRecvScenario, "web-web": webWebScenario,
   connect: connectScenario,
   compat: pipeCompatScenario,

@@ -1,8 +1,36 @@
 // The qrtx page. Its main job is the phone's: scan two codes, connect to both
 // devices, introduce them. It can also send or receive itself, either in place
 // of the second device or by showing a code of its own.
-import init, { Node, parseTicket, aDials, decodeQr, setLogger } from "./pkg/qrtx_web.js";
-import { crc32, zip, zipFits } from "./zip.js";
+import init, * as wasm from "./pkg/qrtx_web.js?v=dev";
+import { crc32, zip, zipFits } from "./zip.js?v=dev";
+
+// `./build.sh stamp` turns every ?v=dev into a hash of the site, so that files
+// of different versions don't get mixed up in caches.
+const VERSION = "?v=dev";
+const WASM = new URL("./pkg/qrtx_web_bg.wasm?v=dev", import.meta.url);
+const { Node, parseTicket, aDials, decodeQr, setLogger } = wasm;
+
+/**
+ * The server ignores that version, so a page from the cache can still get newer
+ * files than it asked for (iOS likes to keep the page but not the big wasm).
+ * Reloads with everything fetched anew, once; returns only if that's no use.
+ */
+async function refresh(href) {
+  try {
+    if (sessionStorage.getItem("refreshed") === VERSION) return;
+    sessionStorage.setItem("refreshed", VERSION);
+    const ours = performance.getEntriesByType("resource").map((e) => e.name).filter((u) => u.startsWith(location.origin));
+    const urls = new Set([location.pathname + location.search, import.meta.url, WASM.href, ...ours]);
+    await Promise.all([...urls].map(async (u) => (await fetch(u, { cache: "reload" })).arrayBuffer()));
+  } catch {
+    return; // offline, or nowhere to remember that we tried
+  }
+  history.replaceState(null, "", href);
+  location.reload();
+  await new Promise(() => {});
+}
+// newer than the page we're in
+if (new URL(import.meta.url).search !== VERSION) await refresh(location.href);
 
 const $ = (sel) => document.querySelector(sel);
 const els = {
@@ -852,6 +880,7 @@ if (location.protocol.startsWith("http")) {
 }
 
 async function boot() {
+  const href = location.href;
   const fragment = takeFragment();
   render();
   const keepDots = new URLSearchParams(location.search).has("relaydots");
@@ -862,9 +891,10 @@ async function boot() {
       `BarcodeDetector ${"BarcodeDetector" in window}, camera API ${!!navigator.mediaDevices?.getUserMedia}, online ${navigator.onLine}`,
   );
   try {
-    await init();
+    await init({ module_or_path: WASM });
   } catch (e) {
     dlog(`wasm init failed: ${errText(e)}`);
+    await refresh(href);
     say(`This browser can't run qrtx (${esc(errText(e))}).`, "err");
     els.scan.disabled = true;
     els.tabs.forEach((el) => (el.disabled = true));
