@@ -1,11 +1,18 @@
-//! The phone side of qrtx, compiled to wasm.
+//! The browser side of qrtx, compiled to wasm.
 //!
-//! The browser can only reach iroh endpoints through relays, which is plenty
-//! for the few small messages needed to introduce the two devices. The devices
-//! then connect to each other directly.
+//! Mostly that's the phone: it scans two devices and introduces them. Browsers
+//! can only reach iroh endpoints through relays, which is plenty for the few
+//! small messages that takes. The devices then connect to each other directly.
+//!
+//! The page can also be one of the two ends, either by taking the second
+//! device's place after scanning one ([`Device::pair_with_us`]) or by showing a
+//! code of its own ([`host`]).
+mod host;
+mod transfer;
+
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::{
     Endpoint, RelayMode, RelayUrl,
     endpoint::{Connection, RecvStream, SendStream, presets},
@@ -13,8 +20,7 @@ use iroh::{
 use n0_future::time::{Instant, timeout};
 use qrtx_proto::{
     ALPN_PAIR, ALPN_PIPE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket, encode_id, endpoint_addr,
-    files::{Entry, MAX_MANIFEST, Manifest, Reply},
-    read_msg, read_msg_max, write_msg, write_msg_max,
+    read_msg, write_msg,
 };
 use serde::Serialize;
 use tracing::{info, warn};
@@ -109,6 +115,18 @@ fn browser_relay(url: RelayUrl, keep_dots: bool) -> RelayUrl {
     u.into()
 }
 
+/// Our relay the way everyone else spells it. Otherwise it looks like another
+/// relay to them, and the server drops whichever of an endpoint's two
+/// connections is older.
+fn public_relay(endpoint: &Endpoint) -> Option<RelayUrl> {
+    let ours = endpoint.addr().relay_urls().next()?.clone();
+    let known = iroh::defaults::prod::default_relay_map().urls::<Vec<RelayUrl>>();
+    let canonical = known
+        .into_iter()
+        .find(|url| browser_relay(url.clone(), false) == ours);
+    Some(canonical.unwrap_or(ours))
+}
+
 fn js_err(err: anyhow::Error) -> JsValue {
     JsError::new(&format!("{err:#}")).into()
 }
@@ -165,6 +183,7 @@ pub fn decode_qr(luma: &[u8], width: usize, height: usize) -> Option<String> {
 pub struct Node {
     endpoint: Endpoint,
     keep_dots: bool,
+    reception: host::Reception,
 }
 
 #[wasm_bindgen]
@@ -220,6 +239,31 @@ impl Node {
         Ok(Node {
             endpoint,
             keep_dots,
+            reception: Default::default(),
+        })
+    }
+
+    /// Show a code ourselves, as the device `name`. With `items`
+    /// (`[{text} | {path, file}]`) we send those, with `undefined` we receive.
+    /// Resolves to a [`host::Hosting`] once we can be reached. Only one code
+    /// is valid at a time; this cancels an earlier one.
+    pub fn host(
+        &self,
+        name: String,
+        items: Option<js_sys::Array>,
+        on_event: js_sys::Function,
+    ) -> js_sys::Promise {
+        let (endpoint, keep_dots) = (self.endpoint.clone(), self.keep_dots);
+        let reception = self.reception.clone();
+        future_to_promise(async move {
+            let out = items
+                .map(|items| transfer::Outgoing::from_js(&items))
+                .transpose()
+                .map_err(js_err)?;
+            host::Hosting::start(endpoint, keep_dots, reception, name, out, on_event)
+                .await
+                .map(JsValue::from)
+                .map_err(js_err)
         })
     }
 
@@ -455,10 +499,10 @@ impl Device {
         self.inner.conn.close(0u32.into(), b"bye");
     }
 
-    /// Make the phone itself this device's peer: `role` is what the phone
-    /// does, `"recv"` (device sends to us) or `"send"`. The phone dials.
-    #[wasm_bindgen(js_name = pairWithPhone)]
-    pub fn pair_with_phone(&self, node: &Node, role: JsValue) -> js_sys::Promise {
+    /// Make this page the device's peer, calling itself `name`. `role` is what
+    /// we do: `"recv"` (the device sends to us) or `"send"`. We'll dial.
+    #[wasm_bindgen(js_name = pairWithUs)]
+    pub fn pair_with_us(&self, node: &Node, name: String, role: JsValue) -> js_sys::Promise {
         let this = self.clone();
         let endpoint = node.endpoint.clone();
         future_to_promise(async move {
@@ -466,9 +510,9 @@ impl Device {
                 serde_wasm_bindgen::from_value(role).map_err(|e| js_err(anyhow!("{e}")))?;
             let msg = PhoneMsg::Pair {
                 id: encode_id(&endpoint.id()),
-                relay: endpoint.addr().relay_urls().next().map(|r| r.to_string()),
+                relay: public_relay(&endpoint).map(|r| r.to_string()),
                 role,
-                name: "phone".into(),
+                name,
                 dial: false,
             };
             this.with_streams(async |send, recv| {
@@ -484,64 +528,62 @@ impl Device {
         })
     }
 
-    /// Receive what the device sends. `on_event` gets `{t: "manifest", summary,
-    /// total, files, entries}`, `{t: "file", path, size}`, each chunk of the
-    /// current file as a `Uint8Array`, and `{t: "progress", bytes}`.
-    #[wasm_bindgen(js_name = receiveFiles)]
-    pub fn receive_files(&self, node: &Node, on_event: js_sys::Function) -> js_sys::Promise {
+    /// Receive what the device sends; see [`transfer::receive`] for the events.
+    pub fn receive(&self, node: &Node, on_event: js_sys::Function) -> js_sys::Promise {
         let this = self.clone();
         let (endpoint, keep_dots) = (node.endpoint.clone(), node.keep_dots);
         future_to_promise(async move {
-            let bytes = this
-                .receive(endpoint, keep_dots, on_event)
-                .await
-                .map_err(|e| {
-                    warn!("receiving failed: {e:#}");
-                    js_err(e)
-                })?;
-            Ok(JsValue::from_f64(bytes as f64))
+            let res = async {
+                let (conn, mut send, mut recv) = this.open_tunnel(&endpoint, keep_dots).await?;
+                let bytes = transfer::receive(&mut send, &mut recv, &on_event).await?;
+                conn.close(0u32.into(), b"done");
+                anyhow::Ok(bytes)
+            }
+            .await;
+            finish_transfer(res)
         })
     }
 
-    /// Send browser `File`s to the device. `on_event` gets `{t: "progress", bytes, total}`.
-    #[wasm_bindgen(js_name = sendFiles)]
-    pub fn send_files(
+    /// Send `[{text} | {path, file}]` to the device.
+    pub fn send(
         &self,
         node: &Node,
-        files: js_sys::Array,
+        items: js_sys::Array,
         on_event: js_sys::Function,
     ) -> js_sys::Promise {
         let this = self.clone();
         let (endpoint, keep_dots) = (node.endpoint.clone(), node.keep_dots);
         future_to_promise(async move {
-            let bytes = this
-                .send(endpoint, keep_dots, files, on_event)
-                .await
-                .map_err(|e| {
-                    warn!("sending failed: {e:#}");
-                    js_err(e)
-                })?;
-            Ok(JsValue::from_f64(bytes as f64))
+            let res = async {
+                let out = transfer::Outgoing::from_js(&items)?;
+                let (conn, mut send, mut recv) = this.open_tunnel(&endpoint, keep_dots).await?;
+                let bytes = transfer::send(&mut send, &mut recv, &out, &on_event).await?;
+                conn.close(0u32.into(), b"done");
+                anyhow::Ok(bytes)
+            }
+            .await;
+            finish_transfer(res)
         })
     }
 }
 
-const CHUNK: usize = 1 << 20;
+fn finish_transfer(res: Result<u64>) -> Result<JsValue, JsValue> {
+    match res {
+        Ok(bytes) => Ok(JsValue::from_f64(bytes as f64)),
+        Err(err) => {
+            warn!("transfer failed: {err:#}");
+            Err(js_err(err))
+        }
+    }
+}
 
 fn emit(cb: &js_sys::Function, value: &JsValue) {
     cb.call1(&JsValue::NULL, value).ok();
 }
 
-#[derive(Serialize)]
-struct Progress {
-    t: &'static str,
-    bytes: u64,
-    total: u64,
-}
-
 impl Device {
     /// Open the tunnel to the device ourselves (it was told to expect us).
-    async fn dial_pipe(
+    async fn open_tunnel(
         &self,
         endpoint: &Endpoint,
         keep_dots: bool,
@@ -555,202 +597,5 @@ impl Device {
         let (mut send, recv) = conn.open_bi().await?;
         send.write_all(&HANDSHAKE).await?;
         Ok((conn, send, recv))
-    }
-
-    async fn receive(
-        &self,
-        endpoint: Endpoint,
-        keep_dots: bool,
-        cb: js_sys::Function,
-    ) -> Result<u64> {
-        let (conn, mut send, mut recv) = self.dial_pipe(&endpoint, keep_dots).await?;
-        let m: Manifest = read_msg_max(&mut recv, MAX_MANIFEST)
-            .await?
-            .context("the device hung up")?;
-        if let Err(err) = m.validate() {
-            write_msg(
-                &mut send,
-                &Reply::Reject {
-                    message: format!("{err:#}"),
-                },
-            )
-            .await
-            .ok();
-            return Err(err);
-        }
-        let total = m.total_bytes();
-        info!("receiving {}", m.summary());
-        #[derive(Serialize)]
-        struct ManifestEv<'a> {
-            t: &'static str,
-            summary: String,
-            total: u64,
-            files: usize,
-            entries: &'a [Entry],
-        }
-        emit(
-            &cb,
-            &to_js(&ManifestEv {
-                t: "manifest",
-                summary: m.summary(),
-                total,
-                files: m.file_count(),
-                entries: &m.entries,
-            }),
-        );
-        write_msg(&mut send, &Reply::Accept).await?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let (mut done, mut reported) = (0u64, 0u64);
-        for e in m.entries.iter().filter(|e| !e.dir) {
-            #[derive(Serialize)]
-            struct FileEv<'a> {
-                t: &'static str,
-                path: &'a str,
-                size: u64,
-            }
-            emit(
-                &cb,
-                &to_js(&FileEv {
-                    t: "file",
-                    path: &e.path,
-                    size: e.size,
-                }),
-            );
-            let mut left = e.size;
-            while left > 0 {
-                let want = (left as usize).min(buf.len());
-                let n = recv
-                    .read(&mut buf[..want])
-                    .await?
-                    .context("the transfer ended early")?;
-                emit(&cb, &js_sys::Uint8Array::from(&buf[..n]).into());
-                left -= n as u64;
-                done += n as u64;
-                if done - reported >= 256 * 1024 || done == total {
-                    reported = done;
-                    emit(
-                        &cb,
-                        &to_js(&Progress {
-                            t: "progress",
-                            bytes: done,
-                            total,
-                        }),
-                    );
-                }
-            }
-        }
-        let mut extra = [0u8; 1];
-        ensure!(
-            recv.read(&mut extra).await?.is_none(),
-            "the device sent more than it announced"
-        );
-        write_msg(&mut send, &Reply::Done { bytes: total }).await?;
-        send.finish().ok();
-        timeout(Duration::from_secs(5), send.stopped()).await.ok();
-        conn.close(0u32.into(), b"done");
-        info!("received {total} bytes");
-        Ok(total)
-    }
-
-    async fn send(
-        &self,
-        endpoint: Endpoint,
-        keep_dots: bool,
-        files: js_sys::Array,
-        cb: js_sys::Function,
-    ) -> Result<u64> {
-        let files: Vec<web_sys::File> = files
-            .iter()
-            .map(|f| {
-                f.dyn_into::<web_sys::File>()
-                    .map_err(|_| anyhow!("not a File"))
-            })
-            .collect::<Result<_>>()?;
-        ensure!(!files.is_empty(), "no files picked");
-        // flat names from the picker; keep them unique
-        let mut seen = std::collections::HashSet::new();
-        let mut entries = Vec::new();
-        for f in &files {
-            let name = safe_name(&f.name());
-            let mut candidate = name.clone();
-            for i in 2.. {
-                if seen.insert(candidate.clone()) {
-                    break;
-                }
-                candidate = match name.rsplit_once('.') {
-                    Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({i}).{ext}"),
-                    _ => format!("{name} ({i})"),
-                };
-            }
-            entries.push(Entry::file(candidate, f.size() as u64));
-        }
-        let m = Manifest { entries };
-        m.validate()?;
-        let total = m.total_bytes();
-        let (conn, mut send, mut recv) = self.dial_pipe(&endpoint, keep_dots).await?;
-        write_msg_max(&mut send, &m, MAX_MANIFEST).await?;
-        match read_msg::<Reply>(&mut recv).await? {
-            Some(Reply::Accept) => {}
-            Some(Reply::Reject { message }) => bail!("the computer refused: {message}"),
-            other => bail!("unexpected reply {other:?}"),
-        }
-        info!("sending {}", m.summary());
-        let mut done = 0u64;
-        for (f, e) in files.iter().zip(&m.entries) {
-            let mut offset = 0u64;
-            while offset < e.size {
-                let end = (offset + CHUNK as u64).min(e.size);
-                let blob = f
-                    .slice_with_f64_and_f64(offset as f64, end as f64)
-                    .map_err(|e| anyhow!("can't read {}: {e:?}", f.name()))?;
-                let data = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
-                    .await
-                    .map_err(|e| anyhow!("can't read {}: {e:?}", f.name()))?;
-                let data = js_sys::Uint8Array::new(&data).to_vec();
-                ensure!(
-                    data.len() as u64 == end - offset,
-                    "{} changed while sending",
-                    f.name()
-                );
-                send.write_all(&data).await?;
-                offset = end;
-                done += data.len() as u64;
-                emit(
-                    &cb,
-                    &to_js(&Progress {
-                        t: "progress",
-                        bytes: done,
-                        total,
-                    }),
-                );
-            }
-        }
-        send.finish()?;
-        match read_msg::<Reply>(&mut recv).await? {
-            Some(Reply::Done { bytes }) if bytes == total => {}
-            Some(Reply::Reject { message }) => bail!("the computer failed: {message}"),
-            other => bail!("the computer didn't confirm the transfer ({other:?})"),
-        }
-        conn.close(0u32.into(), b"done");
-        info!("sent {total} bytes");
-        Ok(total)
-    }
-}
-
-/// Picker names are plain file names, but don't trust them.
-fn safe_name(name: &str) -> String {
-    let name: String = name
-        .chars()
-        .map(|c| {
-            if c == '/' || c == '\\' || c == '\0' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    match name.as_str() {
-        "" | "." | ".." => "file".into(),
-        _ => name,
     }
 }

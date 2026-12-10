@@ -6,7 +6,7 @@
 #   curl -fsSL https://qrtx.lol/run | sh -s -- listen-tcp --host localhost:22
 #   sh -c "$(curl -fsSL https://qrtx.lol/run)" qrtx < file   # keeps your stdin
 #
-# Send files without installing anything:
+# Send files (or text, with -t TEXT) without installing anything:
 #   sender:   curl -fsSL https://qrtx.lol/send | sh -s -- photos/ *.txt
 #   receiver: curl -fsSL https://qrtx.lol/recv | sh
 #

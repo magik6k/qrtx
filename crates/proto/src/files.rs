@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 /// Manifests of big directories don't fit the usual frame limit.
 pub const MAX_MANIFEST: usize = 16 << 20;
 const MAX_PATH: usize = 4096;
+/// Snippets are shown rather than saved, so receivers keep them in memory.
+/// Longer text goes as an ordinary file.
+pub const MAX_TEXT: u64 = 1 << 20;
+/// What a snippet is called if it does end up as a file.
+pub const SNIPPET_NAME: &str = "snippet.txt";
 
 /// One file or (possibly empty) directory, with a `/`-separated relative path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +32,9 @@ pub struct Entry {
     pub dir: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub exec: bool,
+    /// A text snippet, meant to be shown rather than saved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub text: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -44,6 +52,15 @@ impl Entry {
             size,
             dir: false,
             exec: false,
+            text: false,
+        }
+    }
+
+    /// A snippet of `size` bytes (a plain text file if it's too long for one).
+    pub fn text(size: u64) -> Self {
+        Self {
+            text: size <= MAX_TEXT,
+            ..Self::file(SNIPPET_NAME, size)
         }
     }
 
@@ -53,6 +70,7 @@ impl Entry {
             size: 0,
             dir: true,
             exec: false,
+            text: false,
         }
     }
 }
@@ -95,6 +113,11 @@ impl Manifest {
         for e in &self.entries {
             check_path(&e.path)?;
             ensure!(!e.dir || e.size == 0, "directory {} has a size", e.path);
+            ensure!(
+                !e.text || (!e.dir && e.size <= MAX_TEXT),
+                "bad text snippet {}",
+                e.path
+            );
             ensure!(paths.insert(e.path.as_str()), "{} is listed twice", e.path);
             if !e.dir {
                 files.insert(e.path.as_str());
@@ -111,18 +134,17 @@ impl Manifest {
         Ok(())
     }
 
-    /// Just the names: `photos/`, `a.jpg, b.jpg, c.jpg, +2 more`.
+    /// Just the names: `photos/`, `a.jpg, b.jpg, c.jpg, +2 more`, `text`.
     pub fn label(&self) -> String {
         let top = self.top_level();
+        let is_text = |name: &str| self.entries.iter().any(|e| e.text && e.path == name);
         let mut names: Vec<String> = top
             .iter()
             .take(3)
-            .map(|(n, dir)| {
-                if *dir {
-                    format!("{n}/")
-                } else {
-                    (*n).to_owned()
-                }
+            .map(|(n, dir)| match dir {
+                true => format!("{n}/"),
+                false if is_text(n) => "text".to_owned(),
+                false => (*n).to_owned(),
             })
             .collect();
         if top.len() > 3 {
@@ -259,6 +281,26 @@ mod tests {
             many.summary(),
             "0.jpg, 1.jpg, 2.jpg, +2 more (5 files, 5.0 KiB)"
         );
+    }
+
+    #[test]
+    fn snippets() {
+        let m = Manifest {
+            entries: vec![Entry::text(12), Entry::file("a.jpg", 1024)],
+        };
+        m.validate().unwrap();
+        assert_eq!(m.summary(), "text, a.jpg (2 files, 1.0 KiB)");
+        let json = serde_json::to_string(&m.entries[0]).unwrap();
+        assert_eq!(json, r#"{"path":"snippet.txt","size":12,"text":true}"#);
+
+        // too long to show: an ordinary file, which any receiver can take
+        let long = Entry::text(MAX_TEXT + 1);
+        assert!(!long.text);
+        // and a sender can't make us buffer more than that by claiming otherwise
+        let lying = Manifest {
+            entries: vec![Entry { text: true, ..long }],
+        };
+        assert!(lying.validate().is_err());
     }
 
     #[test]

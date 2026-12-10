@@ -8,7 +8,8 @@ end-to-end encrypted, with NAT hole punching and a relay as fallback. Your data
 never goes through the phone or the website. Inspired by
 [dumbpipe](https://github.com/n0-computer/dumbpipe).
 
-Works on Linux and macOS, x86-64 and arm64.
+Works on Linux and macOS, x86-64 and arm64. For files and text, either side can
+also be a browser.
 
 ## Using qrtx.lol
 
@@ -21,15 +22,17 @@ curl -fsSL https://qrtx.lol/sshd | sh                      # on the server
 curl -fsSL https://qrtx.lol/ssh | sh -s -- me@myserver     # on your laptop
 ```
 
-**Send files**, nothing to install:
+**Send files or text**, nothing to install:
 
 ```sh
 curl -fsSL https://qrtx.lol/send | sh -s -- photos/ *.txt  # sender
 curl -fsSL https://qrtx.lol/recv | sh                      # receiver
 ```
 
-Only one computer? Scan just its code: the page offers to receive the files
-on the phone (or, for `recv`, to send files from the phone).
+**In a browser:** [qrtx.lol/#send](https://qrtx.lol/#send) and
+[qrtx.lol/#recv](https://qrtx.lol/#recv) show a QR code too, and pair with the
+commands above or with another browser. Or scan just one code, and the page
+offers to be the other side itself.
 
 **Install** and use it for anything else:
 
@@ -38,6 +41,8 @@ curl -fsSL https://qrtx.lol/install | sh
 
 qrtx send *.jpg photos/                        # machine A: send files/dirs
 qrtx recv                                      # machine B: into the current dir
+qrtx send -t 'some text'                       # or text (`-t -` reads stdin);
+                                               # `qrtx recv` prints it
 tar c dir | qrtx                               # or any pipe; the other
 qrtx | tar x                                   # side runs plain `qrtx`
 
@@ -54,6 +59,9 @@ Notes:
   first (`-y` skips). `qrtx recv DIR/` picks where files land, `qrtx recv NAME`
   renames a single file. Files are written as `.part` and renamed once
   complete; existing files are never overwritten without `--force`.
+- Browsers can't open direct connections, so transfers with one go through a
+  relay, still end-to-end encrypted. Received files stay in memory until you
+  save them, so use the command line for really big ones.
 - To run anything else once without installing, use
   `curl -fsSL https://qrtx.lol/run | sh -s -- <args>`.
 - `qrtx sshd` lets in one connection, then exits.
@@ -115,6 +123,9 @@ GitHub Pages.
    the secret.
 3. It tells each machine about the other. They connect directly. Each machine
    only accepts the peer it was introduced to, and only one pairing per run.
+
+A page that sends or receives does the same as a machine would, with a new
+secret for each code it shows.
 
 The code is in `crates/proto` (QR format and protocol), `crates/cli` (the
 `qrtx` binary), `crates/web` (the browser side), and `site/` (the page).

@@ -480,6 +480,14 @@ async function waitPhase(chrome, phase) {
   })(), 60_000, `phase ${phase}`);
 }
 
+async function clickWhenReady(chrome, selector) {
+  const sel = JSON.stringify(selector);
+  await withTimeout((async () => {
+    while (!(await chrome.evaluate(`(() => { const b = document.querySelector(${sel}); return b.checkVisibility() && !b.disabled; })()`))) await sleep(50);
+  })(), 10_000, `${selector} to be clickable`);
+  await chrome.evaluate(`document.querySelector(${sel}).click()`);
+}
+
 async function phoneRecvScenario(site) {
   log("== the phone receives two files from `qrtx send`");
   const dir = path.join(tmp, "phone-recv");
@@ -509,8 +517,9 @@ async function phoneSendScenario(site) {
   const receiver = await startDevice("e2e-receiver", ["recv", out + "/"], site);
   const chrome = await pageWithDevice(site, receiver.url);
   const { root } = await chrome.send("DOM.getDocument");
-  const { nodeId } = await chrome.send("DOM.querySelector", { nodeId: root.nodeId, selector: "#direct-files" });
+  const { nodeId } = await chrome.send("DOM.querySelector", { nodeId: root.nodeId, selector: "#files" });
   await chrome.send("DOM.setFileInputFiles", { nodeId, files: Object.keys(files).map((n) => path.join(dir, n)) });
+  await clickWhenReady(chrome, "#compose-go");
   await waitPhase(chrome, "done");
   chrome.close();
   const code = await withTimeout(receiver.exited, 15_000, "receiver exit");
@@ -556,8 +565,9 @@ async function pipeCompatScenario(site) {
 }
 
 /** Run qrtx without waiting for a QR code (e.g. with --connect). */
-function runDevice(name, args, site, { stdin = "ignore" } = {}) {
+function runDevice(name, args, site, { stdin = "ignore", cwd } = {}) {
   const proc = spawn(QRTX, args, {
+    cwd,
     env: { ...process.env, QRTX_SITE: site, QRTX_NAME: name, RUST_LOG: process.env.RUST_LOG ?? "warn" },
     stdio: [stdin === "ignore" ? "ignore" : "pipe", "pipe", "pipe"],
   });
@@ -617,7 +627,160 @@ async function connectScenario(site) {
   log("ok: listen-tcp --connect accepted the tunnel, echo went through");
 }
 
+// ---------- the page as a sender/receiver with its own code ----------
+
+/** Opens the page on its send or receive tab. */
+async function openTab(site, tab) {
+  const chrome = await startChrome(null);
+  await chrome.send("Page.navigate", { url: `${site}#${tab}` });
+  await withTimeout((async () => {
+    while ((await chrome.evaluate("window.qrtx?.state.tab").catch(() => null)) !== tab) await sleep(100);
+  })(), 20_000, "page load");
+  return chrome;
+}
+
+const typeText = (chrome, text) => chrome.evaluate(`(() => {
+  const t = document.querySelector("#text");
+  t.value = ${JSON.stringify(text)};
+  t.dispatchEvent(new Event("input"));
+})()`);
+
+/** The code the page shows, checking that what's drawn really is that code. */
+async function shownCode(chrome) {
+  await withTimeout((async () => { while (!(await chrome.evaluate("!!window.qrtx.state.code && !document.querySelector('#host').hidden"))) await sleep(100); })(), 30_000, "the page to show a code");
+  const { url, ticket, decoded } = JSON.parse(await chrome.evaluate(`(async () => {
+    const svg = document.querySelector("#host-qr svg").cloneNode(true);
+    svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    svg.setAttribute("width", 400);
+    svg.setAttribute("height", 400);
+    const img = new Image();
+    img.src = "data:image/svg+xml," + encodeURIComponent(svg.outerHTML);
+    await img.decode();
+    const ctx = Object.assign(document.createElement("canvas"), { width: 400, height: 400 }).getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    const rgba = ctx.getImageData(0, 0, 400, 400).data;
+    const { decodeQr } = await import("./pkg/qrtx_web.js");
+    const decoded = decodeQr(Uint8Array.from({ length: 160000 }, (_, i) => rgba[4 * i]), 400, 400);
+    const { url, ticket } = window.qrtx.state.code;
+    return JSON.stringify({ url, ticket, decoded });
+  })()`));
+  if (decoded !== url) throw new Error(`the QR code reads ${decoded}, not ${url}`);
+  return { url, ticket };
+}
+
+/** What the page received: snippets as {text}, files as {sha}. */
+const receivedBy = async (chrome) => JSON.parse(await chrome.evaluate(`(async () => {
+  const hex = async (f) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", await f.arrayBuffer()))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const out = {};
+  for (const r of window.qrtx.state.received) out[r.path] = r.text === undefined ? { sha: await hex(r.file) } : { text: r.text };
+  return JSON.stringify(out);
+})()`));
+
+async function webSendScenario(site) {
+  log("== the page sends text and a file, showing its own code; `qrtx recv --connect` takes them");
+  const dir = path.join(tmp, "web-send"), out = path.join(dir, "out");
+  mkdirSync(out, { recursive: true });
+  const data = randomBytes(1_800_000), text = 'fn main() {\n\tprintln!("żółć 🦀");\n}\n';
+  writeFileSync(path.join(dir, "data.bin"), data);
+  const chrome = await openTab(site, "send");
+  await typeText(chrome, text);
+  const { root } = await chrome.send("DOM.getDocument");
+  const { nodeId } = await chrome.send("DOM.querySelector", { nodeId: root.nodeId, selector: "#files" });
+  await chrome.send("DOM.setFileInputFiles", { nodeId, files: [path.join(dir, "data.bin")] });
+  await clickWhenReady(chrome, "#compose-go");
+  const { ticket } = await shownCode(chrome);
+  const recv = runDevice("e2e-recv", ["recv", "--connect", ticket], site, { cwd: out });
+  const code = await withTimeout(recv.exited, 60_000, "recv to exit");
+  await waitPhase(chrome, "done");
+  if (code !== 0) throw new Error(`recv exited ${code}\n${recv.stderr}`);
+  if (Buffer.concat(recv.stdout).toString() !== text) throw new Error(`text on stdout differs: ${Buffer.concat(recv.stdout)}`);
+  if (JSON.stringify(tree(out)) !== JSON.stringify({ "data.bin": sha(data) })) throw new Error(`files differ: ${JSON.stringify(tree(out))}`);
+  log("ok: the drawn QR decodes; text arrived on stdout, the file on disk, nothing else");
+
+  // a code is good for one pairing
+  const again = runDevice("e2e-again", ["recv", "--connect", ticket], site, { cwd: out });
+  if ((await withTimeout(again.exited, 60_000, "second recv to exit")) === 0) throw new Error("a used code was accepted again");
+  chrome.close();
+  log("ok: the same code is refused afterwards");
+}
+
+async function webRecvScenario(site) {
+  log("== the page receives text, files and a directory, with hostile names and contents");
+  const dir = path.join(tmp, "web-recv");
+  mkdirSync(path.join(dir, "photos", "sub"), { recursive: true });
+  const evil = `<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>`, evilName = "<b onclick=x>.html";
+  const files = { [evilName]: Buffer.from(evil), "photos/1.jpg": randomBytes(900_000), "photos/sub/empty": Buffer.alloc(0), "photos/sub/ż.jpg": randomBytes(50_000) };
+  for (const [n, b] of Object.entries(files)) writeFileSync(path.join(dir, n), b);
+  const chrome = await openTab(site, "recv");
+  const { ticket } = await shownCode(chrome);
+  const send = runDevice("<i id=evil>name</i>", ["send", "-y", "--connect", ticket, "-t", evil, evilName, "photos"], site, { cwd: dir });
+  const code = await withTimeout(send.exited, 60_000, "send to exit");
+  if (code !== 0) throw new Error(`send exited ${code}\n${send.stderr}`);
+  await waitPhase(chrome, "done");
+  const got = await receivedBy(chrome);
+  const want = { "snippet.txt": { text: evil }, ...Object.fromEntries(Object.entries(files).map(([n, b]) => [n, { sha: sha(b) }])) };
+  if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`received ${JSON.stringify(got)}\nwanted ${JSON.stringify(want)}`);
+  const page = JSON.parse(await chrome.evaluate(`JSON.stringify({
+    shown: document.querySelector("#received .snippet pre").textContent,
+    injected: document.querySelectorAll("#received img, #received script, #received b, #evil").length,
+    pwned: window.pwned ?? null,
+    types: window.qrtx.state.received.map((r) => r.file.type),
+  })`));
+  if (page.shown !== evil || page.injected || page.pwned) throw new Error(`markup from the sender came alive: ${JSON.stringify(page)}`);
+  if (page.types.some((t) => /html|svg|xml/.test(t))) throw new Error(`active content type on a same-origin blob: ${page.types}`);
+  log("ok: everything identical, text shown verbatim, no markup interpreted");
+
+  const zip = path.join(dir, "all.zip");
+  writeFileSync(zip, Buffer.from(await chrome.evaluate(`(async () => {
+    const bytes = new Uint8Array(await (await fetch(document.querySelector("#zip").href)).arrayBuffer());
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    return btoa(s);
+  })()`), "base64"));
+  chrome.close();
+  const listed = JSON.parse(execFileSync("python3", ["-I", "-c", `
+import hashlib, json, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None
+print(json.dumps({n: hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()}))`, zip]).toString());
+  const inZip = { "snippet.txt": sha(evil), ...Object.fromEntries(Object.entries(files).map(([n, b]) => [n, sha(b)])) };
+  if (JSON.stringify(listed) !== JSON.stringify(inZip)) throw new Error(`zip differs: ${JSON.stringify(listed)}`);
+  log("ok: save-all zip is valid and complete");
+}
+
+async function webWebScenario(site) {
+  log("== two browsers showing codes, introduced by a third (the phone)");
+  const text = "https://example.com/some/link";
+  const a = await openTab(site, "send"), b = await openTab(site, "recv");
+  await typeText(a, text);
+  await clickWhenReady(a, "#compose-go");
+  const codes = [await shownCode(a), await shownCode(b)];
+  await pairViaPage(site, codes[0].url, codes[1].url);
+  await Promise.all([waitPhase(a, "done"), waitPhase(b, "done")]);
+  let got = await receivedBy(b);
+  if (got["snippet.txt"]?.text !== text) throw new Error(`got ${JSON.stringify(got)}`);
+  if ((await b.evaluate("document.querySelector('#received a[target]')?.href")) !== text) throw new Error("no link to open a received URL");
+  a.close();
+  log("ok: text went from browser to browser");
+
+  // "Receive more" gives a fresh code; this time whoever scans it sends directly
+  await clickWhenReady(b, "#restart");
+  await withTimeout((async () => { while ((await b.evaluate("window.qrtx.state.phase")) !== "hosting") await sleep(50); })(), 5_000, "hosting again");
+  const next = await shownCode(b);
+  if (next.ticket === codes[1].ticket) throw new Error("the code was reused");
+  const phone = await pageWithDevice(site, next.url);
+  await typeText(phone, "from the phone");
+  await clickWhenReady(phone, "#compose-go");
+  await Promise.all([waitPhase(phone, "done"), waitPhase(b, "done")]);
+  got = await receivedBy(b);
+  phone.close();
+  b.close();
+  if (JSON.stringify(got) !== JSON.stringify({ "snippet.txt": { text: "from the phone" } })) throw new Error(`got ${JSON.stringify(got)}`);
+  log("ok: scanned one browser, typed text, sent it there");
+}
+
 const scenarios = {
+  "web-send": webSendScenario, "web-recv": webRecvScenario, "web-web": webWebScenario,
   connect: connectScenario,
   compat: pipeCompatScenario,
   files: filesScenario, "phone-recv": phoneRecvScenario, "phone-send": phoneSendScenario,
@@ -640,7 +803,8 @@ try {
   console.error("[e2e] FAILED:", e.message);
 } finally {
   for (const c of cleanups.reverse()) try { c(); } catch {}
-  rmSync(tmp, { recursive: true, force: true });
+  // chromium may still be writing to its profile while it dies
+  try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   process.exit(failed ? 1 : 0);
 }
 }

@@ -7,27 +7,50 @@ use qrtx_proto::{
     files::{Entry, MAX_MANIFEST, Manifest, Reply},
     read_msg, read_msg_max, write_msg, write_msg_max,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::{Counted, Progress, part_path, status};
+
+/// Where an entry's contents come from.
+#[derive(Debug)]
+pub enum Source {
+    File(PathBuf),
+    Text(Vec<u8>),
+}
+
+impl Source {
+    pub async fn open(&self) -> Result<Box<dyn AsyncRead + Send + Unpin>> {
+        Ok(match self {
+            Source::File(path) => Box::new(
+                tokio::fs::File::open(path)
+                    .await
+                    .with_context(|| format!("can't read {}", path.display()))?,
+            ),
+            Source::Text(text) => Box::new(std::io::Cursor::new(text.clone())),
+        })
+    }
+}
 
 /// What `qrtx send` will send: the manifest plus where each file comes from.
 #[derive(Debug)]
 pub struct Outgoing {
     pub manifest: Manifest,
     /// Same order as the manifest; `None` for directories.
-    sources: Vec<Option<PathBuf>>,
+    sources: Vec<Option<Source>>,
     /// Symlinks and special files found inside directories (not sent).
     pub skipped: usize,
 }
 
 impl Outgoing {
-    pub fn scan(paths: &[PathBuf]) -> Result<Self> {
+    pub fn scan(text: Option<Vec<u8>>, paths: &[PathBuf]) -> Result<Self> {
         let mut out = Outgoing {
             manifest: Manifest::default(),
             sources: Vec::new(),
             skipped: 0,
         };
+        if let Some(text) = text {
+            out.push(Entry::text(text.len() as u64), Some(Source::Text(text)));
+        }
         for path in paths {
             let meta = std::fs::metadata(path)
                 .with_context(|| format!("can't read {}", path.display()))?;
@@ -51,15 +74,15 @@ impl Outgoing {
         self.manifest.entries.iter().any(|e| e.dir)
     }
 
-    /// One plain file: the only shape a raw pipe peer can take.
-    pub fn single_file(&self) -> Option<&Path> {
-        match (self.manifest.entries.as_slice(), self.sources.as_slice()) {
-            ([e], [Some(p)]) if !e.dir => Some(p),
+    /// One plain file or snippet: the only shape a raw pipe peer can take.
+    pub fn single(&self) -> Option<&Source> {
+        match self.sources.as_slice() {
+            [Some(source)] => Some(source),
             _ => None,
         }
     }
 
-    fn push(&mut self, entry: Entry, source: Option<PathBuf>) {
+    fn push(&mut self, entry: Entry, source: Option<Source>) {
         self.manifest.entries.push(entry);
         self.sources.push(source);
     }
@@ -67,7 +90,7 @@ impl Outgoing {
     fn push_file(&mut self, rel: String, path: &Path, meta: &std::fs::Metadata) {
         let mut entry = Entry::file(rel, meta.len());
         entry.exec = is_exec(meta);
-        self.push(entry, Some(path.to_owned()));
+        self.push(entry, Some(Source::File(path.to_owned())));
     }
 
     fn walk(&mut self, dir: &Path, rel: &str) -> Result<()> {
@@ -164,12 +187,10 @@ pub async fn send_files(
     let progress = Progress::start("sending", "sent", m.label(), Some(total));
     for (entry, source) in m.entries.iter().zip(&out.sources) {
         let Some(source) = source else { continue };
-        let file = tokio::fs::File::open(source)
-            .await
-            .with_context(|| format!("can't read {}", source.display()))?;
-        let mut input = Counted::new(file.take(entry.size), progress.counter());
+        let input = source.open().await?;
+        let mut input = Counted::new(input.take(entry.size), progress.counter());
         let n = tokio::io::copy(&mut input, send).await?;
-        ensure!(n == entry.size, "{} shrank while sending", source.display());
+        ensure!(n == entry.size, "{} shrank while sending", entry.path);
     }
     send.finish()?;
     match read_msg::<Reply>(recv).await? {
@@ -181,24 +202,35 @@ pub async fn send_files(
     Ok(())
 }
 
+/// Where an incoming entry goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Path(PathBuf),
+    /// Snippets are printed, unless we were told where to save things.
+    Stdout,
+}
+
 /// Where every entry of an incoming manifest will land.
-fn plan(m: &Manifest, dest: Option<&Path>, force: bool) -> Result<Vec<PathBuf>> {
+fn plan(m: &Manifest, dest: Option<&Path>, force: bool) -> Result<Vec<Target>> {
     m.validate()?;
     let single_file = matches!(m.entries.as_slice(), [e] if !e.dir);
-    let targets: Vec<PathBuf> = match dest {
+    let root = dest.unwrap_or(Path::new("."));
+    let targets: Vec<Target> = match dest {
         // `qrtx recv out.bin`: a single file can be renamed
         Some(d) if single_file && !d.is_dir() && !d.to_string_lossy().ends_with('/') => {
-            vec![d.to_owned()]
+            vec![Target::Path(d.to_owned())]
         }
-        _ => {
-            let root = dest.unwrap_or(Path::new("."));
-            m.entries
-                .iter()
-                .map(|e| e.path.split('/').fold(root.to_owned(), |p, c| p.join(c)))
-                .collect()
-        }
+        _ => m
+            .entries
+            .iter()
+            .map(|e| match (e.text, dest) {
+                (true, None) => Target::Stdout,
+                _ => Target::Path(e.path.split('/').fold(root.to_owned(), |p, c| p.join(c))),
+            })
+            .collect(),
     };
     for (e, t) in m.entries.iter().zip(&targets) {
+        let Target::Path(t) = t else { continue };
         match (e.dir, t.symlink_metadata()) {
             (true, Ok(meta)) if !meta.is_dir() => {
                 bail!("{} exists and is not a directory", t.display())
@@ -213,6 +245,36 @@ fn plan(m: &Manifest, dest: Option<&Path>, force: bool) -> Result<Vec<PathBuf>> 
         }
     }
     Ok(targets)
+}
+
+/// Print a received snippet: byte for byte into a pipe or file, but without
+/// anything that could drive the terminal if that's where it ends up.
+fn print_snippet(text: &[u8]) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout().lock();
+    if out.is_terminal() {
+        let text = printable(&String::from_utf8_lossy(text));
+        out.write_all(text.as_bytes())?;
+        if !text.ends_with('\n') {
+            out.write_all(b"\n")?;
+        }
+    } else {
+        out.write_all(text)?;
+    }
+    Ok(out.flush()?)
+}
+
+/// Replaces control characters (escape sequences, cursor movement) except
+/// newlines and tabs.
+fn printable(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
 }
 
 /// Receiver side of the framed transfer.
@@ -244,11 +306,24 @@ pub async fn recv_files(
     let total = m.total_bytes();
     // a renamed single file is reported under its new name
     let label = match targets.as_slice() {
-        [t] if !m.entries[0].dir => crate::file_name(t),
+        [Target::Path(t)] if !m.entries[0].dir => crate::file_name(t),
         _ => m.label(),
     };
+    let mut snippets = Vec::new();
     let progress = Progress::start("receiving", "received", label, Some(total));
     for (entry, target) in m.entries.iter().zip(&targets) {
+        let Target::Path(target) = target else {
+            // validated to be small
+            let mut text = Vec::new();
+            let mut input = Counted::new((&mut *recv).take(entry.size), progress.counter());
+            input.read_to_end(&mut text).await?;
+            ensure!(
+                text.len() as u64 == entry.size,
+                "the transfer ended early (in the text)"
+            );
+            snippets.push(text);
+            continue;
+        };
         if entry.dir {
             tokio::fs::create_dir_all(target)
                 .await
@@ -294,7 +369,10 @@ pub async fn recv_files(
     // make sure the sender actually gets our confirmation
     send.stopped().await.ok();
     progress.finish();
-    if m.entries.len() > 1 {
+    for text in &snippets {
+        print_snippet(text)?;
+    }
+    if m.entries.len() > snippets.len() && m.entries.len() > 1 {
         status(format_args!(
             "saved under {}",
             dest.unwrap_or(Path::new(".")).display()
@@ -318,3 +396,53 @@ async fn set_exec(file: &tokio::fs::File, exec: bool) {
 
 #[cfg(not(unix))]
 async fn set_exec(_: &tokio::fs::File, _: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippets_cannot_drive_the_terminal() {
+        assert_eq!(
+            printable("fn main() {\n\tok()\n}\r\n"),
+            "fn main() {\n\tok()\n}\n"
+        );
+        assert_eq!(printable("żółć 🦀"), "żółć 🦀");
+        // clear screen, set title, C1 control sequence, overwrite the line
+        for evil in [
+            "\x1b[2J",
+            "\x1b]0;pwned\x07",
+            "\u{9b}2J",
+            "safe\rrm -rf",
+            "\x08",
+        ] {
+            let out = printable(evil);
+            assert!(!out.chars().any(char::is_control), "{evil:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn snippets_are_printed_unless_told_where_to_save() {
+        let m = Manifest {
+            entries: vec![Entry::text(5), Entry::file("a.bin", 1)],
+        };
+        assert_eq!(
+            plan(&m, None, false).unwrap(),
+            [Target::Stdout, Target::Path("./a.bin".into())]
+        );
+        assert_eq!(
+            plan(&m, Some(Path::new("no-such-dir/")), false).unwrap(),
+            [
+                Target::Path("no-such-dir/snippet.txt".into()),
+                Target::Path("no-such-dir/a.bin".into())
+            ]
+        );
+        let only_text = Manifest {
+            entries: vec![Entry::text(5)],
+        };
+        assert_eq!(
+            plan(&only_text, Some(Path::new("no-such-file")), false).unwrap(),
+            [Target::Path("no-such-file".into())]
+        );
+    }
+}

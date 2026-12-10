@@ -12,6 +12,7 @@
 //!    it was told about in. From there on it works like dumbpipe.
 
 pub mod files;
+pub mod pairing;
 
 use std::{fmt, str::FromStr};
 

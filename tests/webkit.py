@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Pair two real qrtx devices from a WebKit browser (WebKitGTK), to catch
-Safari-engine problems that Chromium-based e2e tests miss.
+"""Pair two real qrtx devices from a WebKit browser (WebKitGTK), then have the
+page itself receive something, to catch Safari-engine problems that
+Chromium-based e2e tests miss.
 
     xvfb-run -a python3 tests/webkit.py path/to/qrtx [--relaydots]
 
@@ -9,6 +10,7 @@ n0 relays. Prints the page state as it changes and the Diagnostics log at the en
 """
 import functools
 import http.server
+import json
 import os
 import re
 import subprocess
@@ -25,7 +27,16 @@ from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 SITE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "site")
 QRTX = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/qrtx")
 RELAYDOTS = "--relaydots" in sys.argv
-TIMEOUT = 90
+TIMEOUT = 120
+TEXT = "line one\n\tżółć 🦀\n"
+PAGE_STATE = {
+    "pair": "JSON.stringify(window.qrtx ? {phase: qrtx.state.phase, slots: qrtx.state.slots.map(s => [s.status, s.error || ''])} : null)",
+    "receive": """JSON.stringify(window.qrtx ? {
+        phase: qrtx.state.phase, ticket: qrtx.state.code?.ticket,
+        received: qrtx.state.received.map(r => [r.path, r.text ?? null]),
+        message: document.querySelector('#message').textContent,
+    } : null)""",
+}
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -72,7 +83,7 @@ def main():
     view.load_uri(page_url)
 
     started = time.time()
-    state = {"added": False, "last": None, "result": 1}
+    state = {"stage": "pair", "added": False, "last": None, "result": 1}
 
     def js(script, then=None):
         def done(v, res):
@@ -85,7 +96,32 @@ def main():
                 then(out)
         view.evaluate_javascript(script, -1, None, None, None, done)
 
+    sender = None
+
+    def start_receiving():
+        """Second part: the page shows a code, and `qrtx send --connect` uses it."""
+        print("now receiving in the page")
+        state.update(stage="receive", last=None)
+        view.load_uri("about:blank")
+        GLib.timeout_add(300, lambda: view.load_uri(site + ("?relaydots" if RELAYDOTS else "") + "#recv"))
+
+    def poll_receiving(s):
+        nonlocal sender
+        page = json.loads(s) if s and s.startswith("{") else {}
+        if page.get("ticket") and sender is None:
+            args = [QRTX, "send", "--connect", page["ticket"], "-t", TEXT, __file__]
+            sender = subprocess.Popen(args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if page.get("phase") == "done":
+            got = page["received"]
+            want = [["snippet.txt", TEXT], [os.path.basename(__file__), None]]
+            ok = got == want and sender.wait(10) == 0
+            print("received as sent" if ok else f"WRONG: got {got}, sender exited {sender.poll()}")
+            finish(0 if ok else 1)
+        elif page.get("phase") == "failed":
+            finish(1)
+
     def finish(code):
+        state["stage"] = "finished"
         state["result"] = code
         def show(log):
             print("\n===== Diagnostics log =====")
@@ -94,11 +130,13 @@ def main():
         js("document.querySelector('#diag-log').textContent", show)
 
     def poll():
+        if state["stage"] == "finished":
+            return False
         if time.time() - started > TIMEOUT:
             print("TIMEOUT")
             finish(1)
             return False
-        if not state["added"] and time.time() - started > 3:
+        if state["stage"] == "pair" and not state["added"] and time.time() - started > 3:
             state["added"] = True
             js(f"window.qrtx && window.qrtx.addTicket({url_b!r})")
 
@@ -106,9 +144,13 @@ def main():
             if s and s != state["last"]:
                 print(f"{time.time() - started:6.1f}s {s}")
                 state["last"] = s
-            if s and ('"phase":"done"' in s or '"phase":"failed"' in s):
-                finish(0 if '"phase":"done"' in s else 1)
-        js("JSON.stringify(window.qrtx ? {phase: qrtx.state.phase, slots: qrtx.state.slots.map(s => [s.status, s.error || ''])} : null)", got)
+            if state["stage"] == "receive":
+                poll_receiving(s)
+            elif state["stage"] == "pair" and s and '"phase":"done"' in s:
+                start_receiving()
+            elif state["stage"] == "pair" and s and '"phase":"failed"' in s:
+                finish(1)
+        js(PAGE_STATE[state["stage"]], got)
         return True
 
     GLib.timeout_add(1000, poll)

@@ -25,7 +25,13 @@
       <p class="tagline">Scan two QR codes with your phone, get a direct encrypted pipe between two computers. P2P over <a href="https://iroh.computer">iroh</a>.</p>
     </header>
 
-    <section id="pairing" aria-label="Pairing">
+    <section id="pairing" aria-label="Pairing" data-tab="scan">
+      <div id="tabs" role="tablist" aria-label="What this page does">
+        <button type="button" role="tab" data-tab="scan" aria-selected="true">scan</button>
+        <button type="button" role="tab" data-tab="send" aria-selected="false">send</button>
+        <button type="button" role="tab" data-tab="recv" aria-selected="false">receive</button>
+      </div>
+
       <div id="viewfinder" hidden>
         <video id="video" playsinline muted autoplay></video>
         <div class="reticle" aria-hidden="true"></div>
@@ -51,20 +57,41 @@
         </li>
       </ol>
 
+      <div id="host" hidden>
+        <div id="host-qr" role="img" aria-label="QR code to scan with your phone"></div>
+      </div>
+
       <div id="message" role="status" aria-live="polite"></div>
+
+      <div id="host-alt" hidden>
+        <div class="cmd one-line"><span class="who">qrtx</span><pre id="host-qrtx"></pre></div>
+        <div class="cmd one-line"><span class="who">no install</span><pre id="host-curl"></pre></div>
+        <div class="cmd one-line"><span class="who">browser</span><pre id="host-link"></pre></div>
+      </div>
 
       <div class="actions">
         <button id="scan" type="button" class="primary">Scan QR code</button>
         <button id="restart" type="button" class="ghost" hidden>Start over</button>
       </div>
 
-      <div id="direct" hidden>
-        <button id="direct-recv" type="button" class="ghost" hidden>…or receive on this phone</button>
-        <button id="direct-send" type="button" class="ghost" hidden>…or send from this phone</button>
-        <input id="direct-files" type="file" multiple hidden>
-        <div id="direct-progress" hidden><div class="bar"><span></span></div><div class="label"></div></div>
-        <ul id="received"></ul>
+      <button id="direct-recv" type="button" class="ghost" hidden></button>
+
+      <form id="composer" hidden>
+        <textarea id="text" rows="5" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+                  placeholder="text or code" aria-label="Text to send"></textarea>
+        <ul id="picked"></ul>
+        <div class="actions">
+          <button id="add-files" type="button" class="ghost">+ files</button>
+          <button id="compose-go" type="submit" class="primary">Show QR code</button>
+        </div>
+        <input id="files" type="file" multiple hidden>
+      </form>
+
+      <div id="progress" hidden><div class="bar"><span></span></div><div class="label"></div></div>
+      <ul id="received"></ul>
+      <div class="actions">
         <button id="share" type="button" class="primary" hidden>Save / share…</button>
+        <a id="zip" class="button" download="qrtx.zip" hidden>Save all (.zip)</a>
       </div>
 
       <details id="paste-box">
@@ -150,7 +177,7 @@
         <li>QR code = endpoint key + relay + one-time secret, in the URL <code>#fragment</code> (never sent to the server)</li>
         <li>phone runs iroh (wasm), dials each computer, proves it saw the code with the secret</li>
         <li>computers connect directly, NAT hole-punched, relay as fallback; each accepts only the introduced key</li>
-        <li>or the phone is the other end: it introduces itself, then sends/receives files (relayed, still end-to-end encrypted)</li>
+        <li>or a browser is one of the ends: <a href="#send">send</a> / <a href="#recv">receive</a> text and files right here (relayed, still end-to-end encrypted)</li>
         <li>this site is static files</li>
       </ul>
     </section>
@@ -159,10 +186,12 @@
       <h2 id="setup-h">usage</h2>
       <p class="note">Run on both machines, scan both codes. Linux / macOS, x86-64 / arm64. Can copy-paste instead? Each one also prints a <code>--connect</code> command for the other machine.</p>
 
-      <h3>send files (no install)</h3>
+      <h3>send files or text (no install)</h3>
       <div class="cmd"><span class="who">sender</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/send | sh -s -- *.jpg notes.txt photos/</code></pre></div>
       <div class="cmd"><span class="who">receiver</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/recv | sh</code></pre></div>
-      <p class="note">directories ask first (<code>-y</code> skips). <code>recv DIR/</code> picks the destination, <code>recv NAME</code> renames a single file. No second computer? Scan just one; the phone can receive or send the files itself.</p>
+      <p class="note">directories ask first (<code>-y</code> skips). <code>recv DIR/</code> picks the destination, <code>recv NAME</code> renames a single file.</p>
+      <p class="note">text: <code>send -t 'some text'</code>, or <code>-t -</code> for stdin; <code>recv</code> prints it.</p>
+      <p class="note">either side can be a browser: <a href="#send">send</a> or <a href="#recv">receive</a> here, or scan just one code and use the phone.</p>
 
       <h3>ssh, no open ports</h3>
       <div class="cmd"><span class="who">server</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/sshd | sh</code></pre></div>
@@ -191,9 +220,10 @@
  then connect peer-to-peer over an end-to-end encrypted iroh tunnel; your
  data never goes through the phone or this site.
 
- [1mSend files[0m [2m(nothing to install; or scan just one side to use the phone)[0m
+ [1mSend files or text[0m [2m(nothing to install; text: send -t TEXT)[0m
    [36mcurl -fsSL https://qrtx.lol/send | sh -s -- photos/ *.txt[0m   [2m# sender[0m
    [36mcurl -fsSL https://qrtx.lol/recv | sh[0m                       [2m# receiver[0m
+   [36mhttps://qrtx.lol/#send[0m or [36m#recv[0m                         [2m# either one, in a browser[0m
 
  [1mSSH in[0m [2m(one session, no open ports)[0m
    [36mcurl -fsSL https://qrtx.lol/sshd | sh[0m                       [2m# server[0m

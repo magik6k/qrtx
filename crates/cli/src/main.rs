@@ -7,7 +7,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -16,15 +16,16 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use iroh::{
-    Endpoint, EndpointId, RelayUrl,
+    Endpoint, EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use n0_future::StreamExt;
 use qrtx_proto::files::human_bytes;
+use qrtx_proto::pairing::{Host, Peer};
 use qrtx_proto::{
-    ALPN_PAIR, ALPN_PIPE, DEFAULT_SITE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket, decode_id,
-    endpoint_addr, read_msg, secret_matches, write_msg,
+    ALPN_PAIR, ALPN_PIPE, DEFAULT_SITE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket,
+    endpoint_addr, read_msg, write_msg,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -111,24 +112,32 @@ enum Command {
         #[arg(long)]
         addr: String,
     },
-    /// Send files and directories to the peer, which runs `qrtx recv`.
+    /// Send files, directories or text to the peer, which runs `qrtx recv`.
     ///
-    /// A single file also works towards a plain `qrtx > FILE`. Sending a
-    /// directory asks for confirmation first.
+    /// The peer can also be a phone or a browser. A single file also works
+    /// towards a plain `qrtx > FILE`. Sending a directory asks for confirmation
+    /// first.
     Send {
         /// Files and directories to send, e.g. `*.jpg notes.txt photos/`.
-        #[arg(required = true, value_name = "PATH")]
+        #[arg(required_unless_present = "text", value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// Send this text, which the other side shows instead of saving;
+        /// `-` reads it from stdin.
+        #[arg(short, long, allow_hyphen_values = true)]
+        text: Option<String>,
         /// Don't ask before sending directories.
         #[arg(short, long)]
         yes: bool,
     },
-    /// Receive files from the peer, which runs `qrtx send` (or the phone).
+    /// Receive files or text from the peer, which runs `qrtx send` (or is a
+    /// phone or browser).
     ///
     /// Files land under DEST (default: the current directory); a single
     /// incoming file can be renamed with `qrtx recv NAME`, and a trailing `/`
     /// always means a directory. Each file is written to FILE.part and renamed
     /// once complete. A plain `qrtx < FILE` on the other side needs a file name here.
+    ///
+    /// Text goes to stdout, unless DEST is given.
     Recv {
         /// Where to save: a directory, or a file name for a single file.
         dest: Option<PathBuf>,
@@ -187,22 +196,6 @@ impl Command {
     }
 }
 
-/// The other machine, as introduced by the phone.
-#[derive(Debug, Clone)]
-struct Peer {
-    id: EndpointId,
-    relay: Option<RelayUrl>,
-    name: String,
-    role: Role,
-    dial: bool,
-}
-
-impl Peer {
-    fn label(&self) -> String {
-        format!("{} [{}]", self.name, self.id.fmt_short())
-    }
-}
-
 #[derive(Debug, Clone)]
 enum TunnelStatus {
     Connected { direct: bool },
@@ -211,15 +204,7 @@ enum TunnelStatus {
 
 #[derive(Debug)]
 struct Device {
-    id: EndpointId,
-    role: Role,
-    secret: [u8; 16],
-    name: String,
-    detail: String,
-    /// The only endpoint allowed on [`ALPN_PIPE`]. Set once, by the phone.
-    peer: OnceLock<Peer>,
-    /// The peer must have this role, or pairing fails with this message.
-    needs_peer: Option<(Role, String)>,
+    host: Host,
     peer_tx: mpsc::Sender<Peer>,
     status: watch::Sender<Option<TunnelStatus>>,
     tunnel_tx: mpsc::Sender<Connection>,
@@ -252,87 +237,21 @@ impl Device {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
-        let msg = timeout(AUTH_TIMEOUT, read_msg::<PhoneMsg>(recv))
+        timeout(AUTH_TIMEOUT, self.host.welcome(send, recv))
             .await
-            .context("timed out waiting for the phone")??;
-        let Some(PhoneMsg::Auth { secret }) = msg else {
-            bail!("expected auth message");
-        };
-        if !secret_matches(&self.secret, &secret) {
-            warn!(%phone, "pairing attempt with a wrong secret");
-            bail!(
-                "wrong secret: is this the QR code currently shown on {}?",
-                self.name
-            );
-        }
-        if self.peer.get().is_some() {
-            bail!("{} is already paired", self.name);
-        }
-        let welcome = DeviceMsg::Welcome {
-            role: self.role,
-            name: self.name.clone(),
-            detail: self.detail.clone(),
-            version: env!("CARGO_PKG_VERSION").into(),
-        };
-        write_msg(send, &welcome).await?;
+            .context("timed out waiting for the phone")?
+            .inspect_err(|err| warn!(%phone, "refused a pairing attempt: {err:#}"))?;
         status(format_args!(
             "[{}] connected, waiting to be paired…",
             phone.fmt_short()
         ));
-
-        // no timeout here: the user may still be scanning the other code; if the
-        // phone goes away, the QUIC idle timeout ends this read.
-        let msg = match read_msg::<PhoneMsg>(recv).await {
-            Ok(Some(msg)) => msg,
-            Ok(None) | Err(_) => {
-                status(format_args!(
-                    "phone [{}] went away, still waiting to be scanned",
-                    phone.fmt_short()
-                ));
-                return Ok(());
-            }
+        let Some(peer) = self.host.meet(send, recv).await? else {
+            status(format_args!(
+                "[{}] went away, still waiting to be scanned",
+                phone.fmt_short()
+            ));
+            return Ok(());
         };
-        let PhoneMsg::Pair {
-            id,
-            relay,
-            role,
-            name,
-            dial,
-        } = msg
-        else {
-            bail!("expected pair message");
-        };
-        let id = decode_id(&id).context("invalid peer id")?;
-        if id == self.id {
-            bail!("both codes belong to {}; scan the other machine", self.name);
-        }
-        match self.role.dials(role) {
-            Err(why) => bail!(why),
-            Ok(Some(expected)) if expected != dial => {
-                bail!("phone asked for the wrong dial direction")
-            }
-            Ok(_) => {}
-        }
-        if let Some((needed, why)) = &self.needs_peer
-            && role != *needed
-        {
-            bail!("{why}");
-        }
-        let relay = relay
-            .map(|r| r.parse::<RelayUrl>())
-            .transpose()
-            .context("invalid peer relay")?;
-        let peer = Peer {
-            id,
-            relay,
-            name,
-            role,
-            dial,
-        };
-        self.peer
-            .set(peer.clone())
-            .map_err(|_| anyhow!("{} is already paired", self.name))?;
-        write_msg(send, &DeviceMsg::Ready).await?;
         self.peer_tx.send(peer).await.ok();
 
         let mut rx = self.status.subscribe();
@@ -371,14 +290,11 @@ struct PipeProtocol(Arc<Device>);
 impl ProtocolHandler for PipeProtocol {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote = conn.remote_id();
-        match self.0.peer.get() {
-            Some(peer) if peer.id == remote && !peer.dial => {
-                self.0.tunnel_tx.send(conn).await.ok();
-            }
-            _ => {
-                warn!(%remote, "rejecting tunnel from an endpoint we were not paired with");
-                conn.close(1u32.into(), b"not paired");
-            }
+        if self.0.host.admits(remote) {
+            self.0.tunnel_tx.send(conn).await.ok();
+        } else {
+            warn!(%remote, "rejecting tunnel from an endpoint we were not paired with");
+            conn.close(1u32.into(), b"not paired");
         }
         Ok(())
     }
@@ -602,8 +518,9 @@ async fn run(cli: Cli) -> Result<()> {
     let mut needs_peer = None;
     match &command {
         Command::Pipe { .. } => {}
-        Command::Send { paths, yes } => {
-            let out = transfer::Outgoing::scan(paths)?;
+        Command::Send { paths, text, yes } => {
+            let text = text.as_deref().map(snippet).transpose()?;
+            let out = transfer::Outgoing::scan(text, paths)?;
             if out.skipped > 0 {
                 status(format_args!(
                     "skipping {} symlink(s) or special file(s) inside the directories",
@@ -617,7 +534,7 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("cancelled");
             }
             detail = format!("sends {}", out.manifest.summary());
-            if out.single_file().is_none() {
+            if out.single().is_none() {
                 needs_peer = Some((
                     Role::Recv,
                     "this sends several files or a directory; run `qrtx recv` on the other side"
@@ -699,13 +616,7 @@ async fn run(cli: Cli) -> Result<()> {
         .clone()
         .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
     let device = Arc::new(Device {
-        id: endpoint.id(),
-        role,
-        secret: Ticket::random_secret(),
-        name,
-        detail: detail.clone(),
-        peer: OnceLock::new(),
-        needs_peer,
+        host: Host::new(endpoint.id(), role, name, detail, needs_peer),
         peer_tx,
         status: watch::Sender::new(None),
         tunnel_tx,
@@ -722,12 +633,21 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let peer = if let Some(target) = &cli.connect {
         let target: Ticket = target.parse().context("invalid --connect ticket")?;
-        pair_directly(&endpoint, &device, &target).await?
+        match pair_directly(&endpoint, &device.host, &target).await {
+            Ok(peer) => peer,
+            Err(err) => {
+                // iroh complains if we just drop everything
+                timeout(Duration::from_secs(3), router.shutdown())
+                    .await
+                    .ok();
+                return Err(err);
+            }
+        }
     } else {
         let relay = endpoint.addr().relay_urls().next().cloned();
-        let ticket = Ticket::new(endpoint.id(), role, device.secret, relay);
-        let hints = connect_hints(&original, &ticket.payload(), &cli.site, &device.name);
-        print_qr(&ticket.to_url(&cli.site), &device, &hints);
+        let ticket = device.host.ticket(relay);
+        let hints = connect_hints(&original, &ticket.payload(), &cli.site, &device.host.name);
+        print_qr(&ticket.to_url(&cli.site), &device.host, &hints);
         tokio::select! {
             peer = peer_rx.recv() => peer.context("pairing channel closed")?,
             _ = terminated() => {
@@ -749,7 +669,10 @@ async fn run(cli: Cli) -> Result<()> {
         run_acceptor(&device, &peer, &command, job, &mut tunnel_rx, tcp_target).await
     };
     if let Err(err) = &res {
-        device.report(TunnelStatus::Failed(format!("{}: {err:#}", device.name)));
+        device.report(TunnelStatus::Failed(format!(
+            "{}: {err:#}",
+            device.host.name
+        )));
         // give the pair session a moment to tell the phone
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -1028,6 +951,22 @@ async fn forward_bidi(
     res.map(|_| ())
 }
 
+/// The argument of `send --text`.
+fn snippet(arg: &str) -> Result<Vec<u8>> {
+    let text = if arg == "-" {
+        if std::io::stdin().is_terminal() {
+            status(format_args!("type or paste the text, then press Ctrl-D"));
+        }
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut text)?;
+        text
+    } else {
+        arg.as_bytes().to_vec()
+    };
+    anyhow::ensure!(!text.is_empty(), "the text to send is empty");
+    Ok(text)
+}
+
 /// What `send`/`recv` work on, prepared before the QR code is shown.
 #[derive(Debug)]
 enum FileJob {
@@ -1053,13 +992,13 @@ async fn forward_pipe(
             transfer::recv_files(&mut send, &mut recv, dest.as_deref(), *force).await
         }
         Some(FileJob::Send(out)) => {
-            let file = out
-                .single_file()
+            let source = out
+                .single()
                 .context("only a single file can go to a plain pipe")?;
-            let f = tokio::fs::File::open(file).await?;
-            let size = f.metadata().await?.len();
-            let progress = Progress::start("sending", "sent", file_name(file), Some(size));
-            let input = Counted::new(f, progress.counter());
+            let (label, size) = (out.manifest.label(), out.manifest.total_bytes());
+            let input = source.open().await?;
+            let progress = Progress::start("sending", "sent", label, Some(size));
+            let input = Counted::new(input, progress.counter());
             forward_io(conn, send, recv, input, &mut tokio::io::stdout(), false).await?;
             progress.finish();
             Ok(())
@@ -1174,7 +1113,7 @@ async fn terminated() {
     }
 }
 
-fn print_qr(url: &str, device: &Device, hints: &[String]) {
+fn print_qr(url: &str, device: &Host, hints: &[String]) {
     let mut err = std::io::stderr().lock();
     match qrcode::QrCode::with_error_correction_level(url, qrcode::EcLevel::M) {
         Ok(code) => {
@@ -1241,7 +1180,7 @@ fn connect_hints(command: &Command, ticket: &str, site: &str, name: &str) -> Vec
 }
 
 /// `--connect`: do what the phone would, with ourselves as the peer.
-async fn pair_directly(endpoint: &Endpoint, device: &Device, target: &Ticket) -> Result<Peer> {
+async fn pair_directly(endpoint: &Endpoint, device: &Host, target: &Ticket) -> Result<Peer> {
     status(format_args!(
         "connecting to [{}] directly…",
         target.id.fmt_short()
@@ -1277,11 +1216,6 @@ async fn pair_directly(endpoint: &Endpoint, device: &Device, target: &Ticket) ->
         .dials(role)
         .map_err(|e| anyhow!(e))?
         .unwrap_or(true);
-    if let Some((needed, why)) = &device.needs_peer
-        && role != *needed
-    {
-        bail!("{why}");
-    }
     let peer = Peer {
         id: target.id,
         relay: target.relay.clone(),
@@ -1289,11 +1223,8 @@ async fn pair_directly(endpoint: &Endpoint, device: &Device, target: &Ticket) ->
         role,
         dial: we_dial,
     };
-    // let it in on our tunnel ALPN if it's the one dialing
-    device
-        .peer
-        .set(peer.clone())
-        .map_err(|_| anyhow!("already paired"))?;
+    // also lets it in on our tunnel ALPN if it's the one dialing
+    device.settle(peer.clone())?;
     let pair = PhoneMsg::Pair {
         id: qrtx_proto::encode_id(&device.id),
         relay: endpoint.addr().relay_urls().next().map(|r| r.to_string()),
