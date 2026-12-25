@@ -16,16 +16,17 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use iroh::{
-    Endpoint, EndpointId,
+    Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, Watcher as _,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use n0_future::StreamExt;
 use qrtx_proto::files::human_bytes;
 use qrtx_proto::pairing::{Host, Peer};
+use qrtx_proto::relay::{self, RelayInfo, Relays};
 use qrtx_proto::{
-    ALPN_PAIR, ALPN_PIPE, DEFAULT_SITE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket,
-    endpoint_addr, read_msg, write_msg,
+    ALPN_PAIR, ALPN_PIPE, DEFAULT_SITE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket, decode_id,
+    encode_id, endpoint_addr, read_msg, write_msg,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -40,6 +41,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the peer gets to show up once we've been paired.
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(60);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a relay picked for the tunnel gets to let us in.
+const SPOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pair this machine with another one by scanning QR codes with a phone.
 ///
@@ -74,6 +77,16 @@ struct Cli {
         value_name = "TICKET"
     )]
     connect: Option<String>,
+
+    /// Your own iroh relay, preferred for the tunnel: a host name, IP[:PORT]
+    /// (plain HTTP, port 3340 by default) or URL, with `?token=T` if it needs one.
+    #[arg(long, env = "QRTX_RELAY", global = true, value_name = "RELAY")]
+    relay: Option<String>,
+
+    /// Only use relays, never direct connections (for testing relays).
+    #[arg(long, env = "QRTX_RELAY_ONLY", global = true, hide = true,
+          value_parser = clap::builder::FalseyValueParser::new())]
+    relay_only: bool,
 
     /// Increase log verbosity (-v, -vv).
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
@@ -198,16 +211,26 @@ impl Command {
 
 #[derive(Debug, Clone)]
 enum TunnelStatus {
-    Connected { direct: bool },
+    Connected { direct: bool, relay: Option<String> },
     Failed(String),
 }
 
 #[derive(Debug)]
 struct Device {
     host: Host,
+    endpoint: Endpoint,
+    /// The relays `endpoint` uses, as everyone spells them.
+    relays: Vec<RelayInfo>,
+    /// One the user asked for, preferred for the tunnel.
+    custom: Option<RelayInfo>,
+    relay_only: bool,
     peer_tx: mpsc::Sender<Peer>,
     status: watch::Sender<Option<TunnelStatus>>,
     tunnel_tx: mpsc::Sender<Connection>,
+    /// Another endpoint of ours, waiting for the tunnel on another relay.
+    spot: std::sync::Mutex<Option<Router>>,
+    /// The relay the tunnel goes through right now, unless it's direct.
+    relayed: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Device {
@@ -215,7 +238,91 @@ impl Device {
         self.status.send_replace(Some(status));
     }
 
-    async fn handle_pair(&self, conn: Connection) -> Result<()> {
+    fn home(&self) -> Option<RelayUrl> {
+        self.endpoint.addr().relay_urls().next().cloned()
+    }
+
+    /// For whoever pairs us.
+    fn relay_report(&self) -> Relays {
+        relay::report(
+            &self.endpoint,
+            self.home().as_ref(),
+            &self.relays,
+            self.custom.as_ref(),
+            true,
+            true,
+        )
+    }
+
+    fn info(&self, url: &RelayUrl) -> RelayInfo {
+        self.relays
+            .iter()
+            .find(|r| relay::same_relay(&r.url, url.as_str()))
+            .cloned()
+            .unwrap_or_else(|| RelayInfo::new(url))
+    }
+
+    fn dial_urls(&self) -> Vec<RelayUrl> {
+        self.relays
+            .iter()
+            .filter_map(|r| r.relay_url().ok())
+            .collect()
+    }
+
+    /// Where to wait for the tunnel: on our endpoint if `via` is its home
+    /// relay (or unset), else on a new endpoint on `via`. Falls back to the
+    /// former if `via` doesn't let us in.
+    async fn open_spot(
+        self: &Arc<Self>,
+        via: Option<RelayInfo>,
+    ) -> (EndpointId, Option<RelayInfo>) {
+        let home = self.home();
+        let at_home = (self.endpoint.id(), home.as_ref().map(|h| self.info(h)));
+        let Some(via) = via else { return at_home };
+        if home
+            .as_ref()
+            .is_some_and(|h| relay::same_relay(h.as_str(), &via.url))
+        {
+            return at_home;
+        }
+        match bind_on(&via, self.relay_only).await {
+            Ok(spot) => {
+                debug!(
+                    "waiting for the tunnel on {} as [{}]",
+                    via.host(),
+                    spot.id().fmt_short()
+                );
+                let id = spot.id();
+                let router = Router::builder(spot)
+                    .accept(ALPN_PIPE, PipeProtocol(self.clone()))
+                    .spawn();
+                *self.spot.lock().unwrap() = Some(router);
+                (id, Some(RelayInfo { ms: None, ..via }))
+            }
+            Err(err) => {
+                status(format_args!(
+                    "can't use relay {}: {err:#}; staying on {}",
+                    via.host(),
+                    at_home
+                        .1
+                        .as_ref()
+                        .map_or("our home relay".into(), |r| r.host())
+                ));
+                at_home
+            }
+        }
+    }
+
+    async fn close_spot(&self) {
+        let spot = self.spot.lock().unwrap().take();
+        if let Some(router) = spot {
+            timeout(Duration::from_secs(3), router.shutdown())
+                .await
+                .ok();
+        }
+    }
+
+    async fn handle_pair(self: &Arc<Self>, conn: Connection) -> Result<()> {
         let phone = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
         let result = self.pair_session(phone, &mut send, &mut recv).await;
@@ -232,26 +339,34 @@ impl Device {
     }
 
     async fn pair_session(
-        &self,
+        self: &Arc<Self>,
         phone: EndpointId,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
-        timeout(AUTH_TIMEOUT, self.host.welcome(send, recv))
-            .await
-            .context("timed out waiting for the phone")?
-            .inspect_err(|err| warn!(%phone, "refused a pairing attempt: {err:#}"))?;
+        timeout(
+            AUTH_TIMEOUT,
+            self.host.welcome(send, recv, || self.relay_report()),
+        )
+        .await
+        .context("timed out waiting for the phone")?
+        .inspect_err(|err| warn!(%phone, "refused a pairing attempt: {err:#}"))?;
         status(format_args!(
             "[{}] connected, waiting to be paired…",
             phone.fmt_short()
         ));
-        let Some(peer) = self.host.meet(send, recv).await? else {
+        let Some(peer) = self.host.meet(recv).await? else {
             status(format_args!(
                 "[{}] went away, still waiting to be scanned",
                 phone.fmt_short()
             ));
             return Ok(());
         };
+        let at = match peer.dial {
+            true => None,
+            false => Some(self.open_spot(peer.via.clone()).await),
+        };
+        Host::ready(send, at).await?;
         self.peer_tx.send(peer).await.ok();
 
         let mut rx = self.status.subscribe();
@@ -263,8 +378,8 @@ impl Device {
         .context("timed out setting up the tunnel")??
         .clone();
         match status {
-            Some(TunnelStatus::Connected { direct }) => {
-                write_msg(send, &DeviceMsg::Connected { direct }).await
+            Some(TunnelStatus::Connected { direct, relay }) => {
+                write_msg(send, &DeviceMsg::Connected { direct, relay }).await
             }
             Some(TunnelStatus::Failed(message)) => bail!(message),
             None => unreachable!(),
@@ -608,7 +723,20 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Sshd { .. } | Command::Ssh { .. } => unreachable!("handled above"),
     }
 
-    let endpoint = Endpoint::builder(presets::N0).bind().await?;
+    let custom = cli
+        .relay
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(|r| RelayInfo::custom(r, None))
+        .transpose()
+        .context("invalid --relay")?;
+    let (map, relays) = our_relays()?;
+    let mut builder = Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(map));
+    if cli.relay_only {
+        builder = builder.clear_ip_transports();
+    }
+    let endpoint = builder.bind().await?;
+    watch_denials(&endpoint);
     let (peer_tx, mut peer_rx) = mpsc::channel(1);
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel(4);
     let name = cli
@@ -617,9 +745,15 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
     let device = Arc::new(Device {
         host: Host::new(endpoint.id(), role, name, detail, needs_peer),
+        endpoint: endpoint.clone(),
+        relays,
+        custom,
+        relay_only: cli.relay_only,
         peer_tx,
         status: watch::Sender::new(None),
         tunnel_tx,
+        spot: Default::default(),
+        relayed: Default::default(),
     });
     let router = Router::builder(endpoint.clone())
         .accept(ALPN_PAIR, PairProtocol(device.clone()))
@@ -633,10 +767,11 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let peer = if let Some(target) = &cli.connect {
         let target: Ticket = target.parse().context("invalid --connect ticket")?;
-        match pair_directly(&endpoint, &device.host, &target).await {
+        match pair_directly(&device, &target).await {
             Ok(peer) => peer,
             Err(err) => {
                 // iroh complains if we just drop everything
+                device.close_spot().await;
                 timeout(Duration::from_secs(3), router.shutdown())
                     .await
                     .ok();
@@ -664,11 +799,24 @@ async fn run(cli: Cli) -> Result<()> {
 
     let job = job.as_ref();
     let res = if peer.dial {
-        run_dialer(&endpoint, &device, &peer, &command, job, tcp_listener).await
+        run_dialer(&device, &peer, &command, job, tcp_listener).await
     } else {
         run_acceptor(&device, &peer, &command, job, &mut tunnel_rx, tcp_target).await
     };
     if let Err(err) = &res {
+        let relayed = device.relayed.lock().unwrap().clone();
+        if let Some(host) = relayed {
+            let limits = match relay::is_qrtx(&host) {
+                true => format!(
+                    " (it carries {}; --relay picks your own)",
+                    relay::QRTX_RELAY_LIMITS
+                ),
+                false => String::new(),
+            };
+            status(format_args!(
+                "the tunnel went through relay {host}, which may have cut it off{limits}"
+            ));
+        }
         device.report(TunnelStatus::Failed(format!(
             "{}: {err:#}",
             device.host.name
@@ -676,14 +824,76 @@ async fn run(cli: Cli) -> Result<()> {
         // give the pair session a moment to tell the phone
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    device.close_spot().await;
     timeout(Duration::from_secs(3), router.shutdown())
         .await
         .ok();
     res
 }
 
-async fn dial(endpoint: &Endpoint, peer: &Peer) -> Result<Connection> {
-    let addr = endpoint_addr(peer.id, peer.relay.clone());
+/// n0's relays and the qrtx relay, for our endpoint's relay map and as we
+/// tell others about them.
+fn our_relays() -> Result<(RelayMap, Vec<RelayInfo>)> {
+    let map = iroh::defaults::prod::default_relay_map();
+    let mut relays: Vec<RelayInfo> = map
+        .urls::<Vec<RelayUrl>>()
+        .iter()
+        .map(RelayInfo::new)
+        .collect();
+    if let Some(qrtx) = RelayInfo::qrtx() {
+        map.insert(qrtx.relay_url()?, Arc::new(qrtx.config()?));
+        relays.push(qrtx);
+    }
+    Ok((map, relays))
+}
+
+/// An endpoint whose only relay is `via`, once that lets it in.
+async fn bind_on(via: &RelayInfo, relay_only: bool) -> Result<Endpoint> {
+    let mut builder =
+        Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(RelayMap::from(via.config()?)));
+    if relay_only {
+        builder = builder.clear_ip_transports();
+    }
+    let endpoint = builder.bind().await?;
+    if timeout(SPOT_TIMEOUT, endpoint.online()).await.is_ok() {
+        watch_denials(&endpoint);
+        return Ok(endpoint);
+    }
+    let status = endpoint.home_relay_status().get();
+    let why = status.iter().find_map(|s| {
+        s.auth_denied_reason()
+            .map(|r| format!("refused: {r}"))
+            .or_else(|| s.last_error().map(|e| format!("{e:#}")))
+    });
+    endpoint.close().await;
+    Err(anyhow!(why.unwrap_or_else(|| "it didn't answer".into())))
+}
+
+/// Say so when a relay turns us away, e.g. once we've used up what it allows.
+fn watch_denials(endpoint: &Endpoint) {
+    let mut statuses = endpoint.home_relay_status().stream();
+    tokio::spawn(async move {
+        let mut said = std::collections::HashSet::new();
+        while let Some(list) = statuses.next().await {
+            for s in &list {
+                if let Some(reason) = s.auth_denied_reason()
+                    && said.insert(reason.to_owned())
+                {
+                    let host = RelayInfo::new(s.url()).host();
+                    status(format_args!("relay {host} refused us: {reason}"));
+                }
+            }
+        }
+    });
+}
+
+async fn dial(endpoint: &Endpoint, ours: &[RelayUrl], peer: &Peer) -> Result<Connection> {
+    let relay = peer
+        .relay
+        .as_ref()
+        .map(|r| relay::dial_url(r, ours))
+        .transpose()?;
+    let addr = endpoint_addr(peer.id, relay);
     let mut last_err = anyhow!("no attempts made");
     for attempt in 0..4 {
         if attempt > 0 {
@@ -704,24 +914,49 @@ async fn dial(endpoint: &Endpoint, peer: &Peer) -> Result<Connection> {
     Err(last_err.context(format!("could not connect to {}", peer.label())))
 }
 
+/// The relay a tunnel goes through when it's not direct.
+fn tunnel_relay(conn: &Connection) -> Option<String> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected() && !p.is_ip())
+        .and_then(|p| match p.remote_addr() {
+            iroh::TransportAddr::Relay(url) => Some(RelayInfo::new(url).host()),
+            _ => None,
+        })
+}
+
 fn tunnel_up(device: &Device, peer: &Peer, conn: &Connection) {
     let direct = is_direct(conn);
-    device.report(TunnelStatus::Connected { direct });
+    let relay = tunnel_relay(conn);
+    device.report(TunnelStatus::Connected {
+        direct,
+        relay: relay.clone(),
+    });
     status(format_args!(
         "tunnel to {} is up ({})",
         peer.label(),
         if direct {
-            "direct"
+            "direct".to_owned()
         } else {
-            "via relay, trying to go direct"
+            format!(
+                "via relay {}, trying to go direct",
+                relay.as_deref().unwrap_or("?")
+            )
         }
     ));
-    let conn = conn.clone();
+    *device.relayed.lock().unwrap() = relay.filter(|_| !direct);
+    let (conn, relayed) = (conn.clone(), device.relayed.clone());
     tokio::spawn(async move {
         let mut was_direct = direct;
         let mut paths = conn.paths_stream();
         while let Some(list) = paths.next().await {
             let direct = list.iter().any(|p| p.is_selected() && p.is_ip());
+            if !direct && let Some(relay) = tunnel_relay(&conn) {
+                *relayed.lock().unwrap() = Some(relay);
+            }
+            if direct {
+                *relayed.lock().unwrap() = None;
+            }
             if direct != was_direct {
                 status(format_args!(
                     "{}",
@@ -742,14 +977,15 @@ fn is_direct(conn: &Connection) -> bool {
 }
 
 async fn run_dialer(
-    endpoint: &Endpoint,
     device: &Device,
     peer: &Peer,
     command: &Command,
     job: Option<&FileJob>,
     tcp_listener: Option<TcpListener>,
 ) -> Result<()> {
-    let conn = dial(endpoint, peer).await?;
+    let endpoint = &device.endpoint;
+    let ours = device.dial_urls();
+    let conn = dial(endpoint, &ours, peer).await?;
     tunnel_up(device, peer, &conn);
     match command {
         Command::Pipe { .. } | Command::Send { .. } | Command::Recv { .. } => {
@@ -777,6 +1013,7 @@ async fn run_dialer(
                 };
                 debug!(%from, "accepted tcp connection");
                 let (conn, endpoint, peer) = (conn.clone(), endpoint.clone(), peer.clone());
+                let ours = ours.clone();
                 tokio::spawn(async move {
                     let res = async {
                         let conn = {
@@ -786,7 +1023,7 @@ async fn run_dialer(
                                     "tunnel was closed, reconnecting to {}",
                                     peer.label()
                                 ));
-                                *conn = dial(&endpoint, &peer).await?;
+                                *conn = dial(&endpoint, &ours, &peer).await?;
                             }
                             conn.clone()
                         };
@@ -984,6 +1221,17 @@ async fn forward_pipe(
     peer_role: Role,
     job: Option<&FileJob>,
 ) -> Result<()> {
+    if let Some(FileJob::Send(out)) = job
+        && out.manifest.total_bytes() > relay::QRTX_RELAY_SESSION_BYTES
+        && tunnel_relay(conn).is_some_and(|r| relay::is_qrtx(&r))
+        && !is_direct(conn)
+    {
+        status(format_args!(
+            "this is more than the qrtx relay carries ({}): it only finishes if the \
+             connection goes direct; --relay picks your own",
+            relay::QRTX_RELAY_LIMITS
+        ));
+    }
     match job {
         Some(FileJob::Send(out)) if peer_role == Role::Recv => {
             transfer::send_files(&mut send, &mut recv, out).await
@@ -1180,14 +1428,14 @@ fn connect_hints(command: &Command, ticket: &str, site: &str, name: &str) -> Vec
 }
 
 /// `--connect`: do what the phone would, with ourselves as the peer.
-async fn pair_directly(endpoint: &Endpoint, device: &Host, target: &Ticket) -> Result<Peer> {
+async fn pair_directly(device: &Arc<Device>, target: &Ticket) -> Result<Peer> {
     status(format_args!(
         "connecting to [{}] directly…",
         target.id.fmt_short()
     ));
     let conn = timeout(
         Duration::from_secs(30),
-        endpoint.connect(target.addr(), ALPN_PAIR),
+        device.endpoint.connect(target.addr(), ALPN_PAIR),
     )
     .await
     .context("timed out reaching the other machine; is qrtx still running there?")?
@@ -1200,8 +1448,10 @@ async fn pair_directly(endpoint: &Endpoint, device: &Host, target: &Ticket) -> R
         },
     )
     .await?;
-    let (role, name) = match read_msg::<DeviceMsg>(&mut recv).await? {
-        Some(DeviceMsg::Welcome { role, name, .. }) => (role, name),
+    let (role, name, theirs) = match read_msg::<DeviceMsg>(&mut recv).await? {
+        Some(DeviceMsg::Welcome {
+            role, name, relays, ..
+        }) => (role, name, relays),
         Some(DeviceMsg::Error { message }) => bail!(message),
         other => bail!("unexpected reply {other:?}"),
     };
@@ -1212,29 +1462,56 @@ async fn pair_directly(endpoint: &Endpoint, device: &Host, target: &Ticket) -> R
     );
     // whoever the role rules say; either way when it doesn't matter
     let we_dial = device
+        .host
         .role
         .dials(role)
         .map_err(|e| anyhow!(e))?
         .unwrap_or(true);
-    let peer = Peer {
+    let ours = device.relay_report();
+    let mut peer = Peer {
         id: target.id,
-        relay: target.relay.clone(),
+        relay: target.relay.as_ref().map(|r| device.info(r)),
         name,
         role,
         dial: we_dial,
+        via: None,
     };
-    // also lets it in on our tunnel ALPN if it's the one dialing
-    device.settle(peer.clone())?;
-    let pair = PhoneMsg::Pair {
-        id: qrtx_proto::encode_id(&device.id),
-        relay: endpoint.addr().relay_urls().next().map(|r| r.to_string()),
-        role: device.role,
-        name: device.name.clone(),
-        dial: !we_dial,
+    // claims our one pairing, and lets them in on our tunnel ALPN if they dial
+    device.host.settle(peer.clone())?;
+    let pair = if we_dial {
+        // they wait for us on the relay that suits us both
+        PhoneMsg::Pair {
+            id: encode_id(&device.host.id),
+            relay: device.home().map(|r| device.info(&r)),
+            role: device.host.role,
+            name: device.host.name.clone(),
+            dial: false,
+            via: relay::choose(device.custom.as_ref(), &theirs, &ours),
+        }
+    } else {
+        let via = relay::choose(device.custom.as_ref(), &ours, &theirs);
+        let (id, relay) = device.open_spot(via).await;
+        PhoneMsg::Pair {
+            id: encode_id(&id),
+            relay,
+            role: device.host.role,
+            name: device.host.name.clone(),
+            dial: true,
+            via: None,
+        }
     };
     write_msg(&mut send, &pair).await?;
     match read_msg::<DeviceMsg>(&mut recv).await? {
-        Some(DeviceMsg::Ready) => {}
+        Some(DeviceMsg::Ready { id, relay }) => {
+            if we_dial {
+                if let Some(id) = id {
+                    peer.id = decode_id(&id).context("invalid id in the reply")?;
+                }
+                if relay.is_some() {
+                    peer.relay = relay;
+                }
+            }
+        }
         Some(DeviceMsg::Error { message }) => bail!(message),
         other => bail!("unexpected reply {other:?}"),
     }
@@ -1254,7 +1531,7 @@ fn split_ssh_args(argv: &[String]) -> (&[String], Option<Vec<String>>) {
     let mut i = 1;
     while let Some(arg) = argv.get(i) {
         match arg.as_str() {
-            "--site" | "--name" | "--connect" | "-c" => i += 2,
+            "--site" | "--name" | "--connect" | "-c" | "--relay" => i += 2,
             a if a.starts_with('-') => i += 1,
             _ => break,
         }
@@ -1295,6 +1572,9 @@ fn exec_ssh(cli: &Cli, mut args: Vec<String>) -> Result<()> {
     }
     if let Some(ticket) = &cli.connect {
         ssh.env("QRTX_CONNECT", ticket);
+    }
+    if let Some(relay) = &cli.relay {
+        ssh.env("QRTX_RELAY", relay);
     }
     let err = ssh.exec();
     Err(err).context("could not run ssh; is the OpenSSH client installed?")

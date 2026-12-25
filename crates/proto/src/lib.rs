@@ -7,12 +7,15 @@
 //! 2. The phone scans both codes, dials each device on [`ALPN_PAIR`] (which
 //!    authenticates the device by its endpoint id) and proves it saw the QR code
 //!    by sending the secret ([`PhoneMsg::Auth`]).
-//! 3. The phone tells each device about the other ([`PhoneMsg::Pair`]). One of
-//!    them dials the other on [`ALPN_PIPE`]; the acceptor only lets the endpoint id
-//!    it was told about in. From there on it works like dumbpipe.
+//! 3. The phone picks a relay for the tunnel from what both reported
+//!    ([`relay::choose`]) and introduces the devices ([`PhoneMsg::Pair`]): first
+//!    the one that accepts, which says where it waits ([`DeviceMsg::Ready`]), then
+//!    the one that dials it there on [`ALPN_PIPE`]. The acceptor only lets the
+//!    endpoint id it was told about in. From there on it works like dumbpipe.
 
 pub mod files;
 pub mod pairing;
+pub mod relay;
 
 use std::{fmt, str::FromStr};
 
@@ -23,6 +26,8 @@ use iroh::{
     endpoint::{RecvStream, SendStream},
 };
 use serde::{Deserialize, Serialize};
+
+use crate::relay::{RelayInfo, Relays};
 
 /// ALPN the phone uses to talk to a device.
 pub const ALPN_PAIR: &[u8] = b"qrtx/pair/1";
@@ -330,10 +335,14 @@ pub enum PhoneMsg {
     /// Who to tunnel with, and whether to dial or wait for them.
     Pair {
         id: String,
-        relay: Option<String>,
+        /// With `dial`, the relay to dial them through.
+        relay: Option<RelayInfo>,
         role: Role,
         name: String,
         dial: bool,
+        /// Without `dial`: the relay to wait for them on, if not the home relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<RelayInfo>,
     },
 }
 
@@ -347,12 +356,23 @@ pub enum DeviceMsg {
         name: String,
         detail: String,
         version: String,
+        #[serde(default)]
+        relays: Relays,
     },
-    /// The device accepted the [`PhoneMsg::Pair`] and is dialing/waiting.
-    Ready,
-    /// The tunnel to the peer is up.
+    /// The device accepted the [`PhoneMsg::Pair`] and is dialing, or waiting
+    /// as `id` on `relay`.
+    Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<RelayInfo>,
+    },
+    /// The tunnel to the peer is up; `relay` is the host it goes through
+    /// unless it's direct.
     Connected {
         direct: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<String>,
     },
     Error {
         message: String,

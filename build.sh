@@ -4,6 +4,7 @@
 #   ./build.sh                  everything this machine can build
 #   ./build.sh web              wasm scanner         -> site/pkg/
 #   ./build.sh bin [TARGET...]  qrtx binaries        -> site/dl/*.gz + SHA256SUMS
+#                               (and qrtx-relay, the relay server, for Linux)
 #   ./build.sh scripts          site/{run,install,send,recv,ssh,sshd} from scripts/qrtx.sh
 #   ./build.sh checksums        regenerate site/dl/SHA256SUMS
 #   ./build.sh stamp            version the page's asset URLs, so caches can't mix releases
@@ -77,13 +78,14 @@ bin() {
             *-linux-musl)
                 say "building $t"
                 if command -v cargo-zigbuild >/dev/null; then
-                    cargo zigbuild --release --locked --target "$t" -p qrtx
+                    cargo zigbuild --release --locked --target "$t" -p qrtx -p qrtx-relay
                 elif [ "$host_os" = Linux ] && [ "${t%%-*}" = "$(uname -m)" ]; then
-                    cargo build --release --locked --target "$t" -p qrtx
+                    cargo build --release --locked --target "$t" -p qrtx -p qrtx-relay
                 else
                     warn "skipping $t: install cargo-zigbuild to cross-compile"
                     continue
                 fi
+                gzip -9 -n -c "$TARGET_DIR/$t/release/qrtx-relay" >"site/dl/qrtx-relay-$name.gz"
                 ;;
         esac
         gzip -9 -n -c "$TARGET_DIR/$t/release/qrtx" >"site/dl/qrtx-$name.gz"

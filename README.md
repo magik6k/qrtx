@@ -73,6 +73,46 @@ Notes:
   scanning.
 - `qrtx --help` lists everything.
 
+## Relays
+
+When the machines can't connect directly, the tunnel goes through an
+[iroh relay](https://docs.iroh.computer/concepts/relays) (it only ever sees
+encrypted data). qrtx knows n0's public relays and its own, `relay.qrtx.lol`,
+which carries up to **1 GB per transfer and 10 GB per IP per day**. Each machine
+measures how far it is from every relay; whoever pairs them picks the one that's
+quickest for both, favouring the qrtx relay as n0's are shared by everyone.
+
+For bigger transfers, run your own relay and point qrtx at it. It's then used
+for the tunnel whenever both sides can reach it:
+
+```sh
+qrtx send big.iso --relay relay.example.com             # TLS, port 443
+qrtx send big.iso --relay 'relay.example.com?token=T'   # one that wants a token
+qrtx send big.iso --relay 192.168.1.10                  # plain HTTP, port 3340
+```
+
+`QRTX_RELAY` does the same. On the page, it's under *relay* below the scan
+button, and applies to the machines the page pairs (browsers only reach relays
+over TLS). A bare IP address means plain HTTP, as with `iroh-relay --dev`
+(port 3340 unless given). Any iroh relay works:
+
+- [`iroh-relay`](https://crates.io/crates/iroh-relay)
+  (`cargo install iroh-relay --features server`).
+- `qrtx-relay` from this repo, which runs `relay.qrtx.lol`: iroh's relay plus a
+  shared token and limits per session (one qrtx run) and per client IP per day,
+  with a Let's Encrypt certificate once its hostname points at it:
+
+  ```sh
+  curl -fsSL https://qrtx.lol/dl/qrtx-relay-linux-amd64.gz | gunzip > qrtx-relay
+  chmod +x qrtx-relay
+  ./qrtx-relay --hostname relay.example.com --public-ip 203.0.113.7 --token T \
+      --session-limit 1GB --daily-limit 10GB     # ports 80, 443 and UDP 7842
+  ./qrtx-relay --tls none --http 0.0.0.0:3340 --token T    # LAN, no TLS
+  ```
+
+  `deploy/qrtx-relay.cloud-init.yaml` sets one up as a systemd service on a
+  fresh Debian VM.
+
 ## Self-hosting
 
 The site is plain static files, with no server-side code. To host your own:
@@ -88,7 +128,9 @@ export QRTX_SITE=https://qrtx.example.com
 ```
 
 `QRTX_SITE` goes into the install scripts (where to download from) and into
-the binaries (where the QR codes point).
+the binaries (where the QR codes point). `QRTX_RELAY_URL` and
+`QRTX_RELAY_TOKEN` bake in your own relay in place of the qrtx one (an empty
+URL leaves it out).
 
 macOS binaries have to be built on a Mac. With the same `QRTX_SITE`, run:
 
@@ -121,14 +163,18 @@ GitHub Pages.
 2. The web page runs iroh in the browser (compiled to wasm). It dials each
    machine, checks the key from the code, and proves it saw the code by sending
    the secret.
-3. It tells each machine about the other. They connect directly. Each machine
-   only accepts the peer it was introduced to, and only one pairing per run.
+3. It picks a relay for the tunnel from the relay latencies both reported, then
+   tells each machine about the other: first the one that accepts, which waits
+   on that relay (with a new endpoint if it's not its own), then the one that
+   dials it there. They go direct if they can. Each machine only accepts the
+   peer it was introduced to, and only one pairing per run.
 
 A page that sends or receives does the same as a machine would, with a new
 secret for each code it shows.
 
-The code is in `crates/proto` (QR format and protocol), `crates/cli` (the
-`qrtx` binary), `crates/web` (the browser side), and `site/` (the page).
+The code is in `crates/proto` (QR format, protocol, relay choice), `crates/cli`
+(the `qrtx` binary), `crates/web` (the browser side), `crates/relay`
+(`qrtx-relay`), and `site/` (the page).
 `scripts/qrtx.sh` is the template for `/run`, `/install`, `/send`, `/recv`, `/ssh` and `/sshd`.
 
 ## License

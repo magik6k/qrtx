@@ -8,7 +8,7 @@ import { crc32, zip, zipFits } from "./zip.js?v=dev";
 // of different versions don't get mixed up in caches.
 const VERSION = "?v=dev";
 const WASM = new URL("./pkg/qrtx_web_bg.wasm?v=dev", import.meta.url);
-const { Node, parseTicket, aDials, decodeQr, setLogger } = wasm;
+const { Node, parseTicket, aDials, decodeQr, setLogger, parseRelay } = wasm;
 
 /**
  * The server ignores that version, so a page from the cache can still get newer
@@ -47,6 +47,10 @@ const els = {
   pasteForm: $("#paste-form"),
   paste: $("#paste"),
   pasteBox: $("#paste-box"),
+  relayBox: $("#relay-box"),
+  relayForm: $("#relay-form"),
+  relay: $("#relay"),
+  relayNow: $("#relay-now"),
   pairing: $("#pairing"),
   host: $("#host"),
   hostAlt: $("#host-alt"),
@@ -197,6 +201,7 @@ function render() {
   state.slots.forEach((_, i) => renderSlot(i));
   els.scan.hidden = !collect || !!scanner.stream || bothFilled();
   els.pasteBox.hidden = !collect;
+  els.relayBox.hidden = !collect || tab !== "scan";
   els.pairing.dataset.tab = tab;
   els.host.hidden = els.hostAlt.hidden = !(phase === "hosting" && state.code);
 
@@ -321,8 +326,8 @@ async function maybePair() {
     say("Introducing the computers…");
     setSlot(acceptor, "busy", "pairing");
     setSlot(dialer, "busy", "pairing");
-    // the acceptor must know who to let in before the dialer shows up
-    await acceptor.device.pair(dialer.device, false);
+    // the acceptor must know who to let in, and where, before the dialer shows up
+    await acceptor.device.pair(dialer.device, false, relaySetting());
     setSlot(acceptor, "busy", "waiting");
     await dialer.device.pair(acceptor.device, true);
     setSlot(dialer, "busy", "dialing");
@@ -333,7 +338,8 @@ async function maybePair() {
   const results = await Promise.allSettled(
     state.slots.map(async (s) => {
       const r = await s.device.waitConnected();
-      setSlot(s, "done", r.direct ? "linked · direct" : "linked");
+      setSlot(s, "done", r.direct ? "linked · direct" : r.relay ? `linked · ${r.relay}` : "linked");
+      dlog(`slot ${state.slots.indexOf(s) + 1}: tunnel ${r.direct ? "direct" : `via ${r.relay ?? "a relay"}`}`);
       return r;
     }),
   );
@@ -585,7 +591,7 @@ async function direct(role, items) {
     setSlot(s, "busy", role === "recv" ? "sending" : "receiving");
     say(role === "recv" ? "Receiving…" : "Sending…");
     dlog(`direct: ${role} with ${s.dev.short}`);
-    await s.device.pairWithUs(node, OUR_NAME, role);
+    await s.device.pairWithUs(node, OUR_NAME, role, relaySetting());
     // the device reports when our tunnel shows up; read that in the background
     const connected = s.device.waitConnected().catch((e) => dlog(`direct: ${errText(e)}`));
     const transfer = new Transfer(role === "recv" ? "receiving" : "sending");
@@ -812,6 +818,58 @@ els.tabs.forEach((el) => el.addEventListener("click", () => setTab(el.dataset.ta
 els.scan.addEventListener("click", startScanner);
 els.stopScan.addEventListener("click", stopScanner);
 els.restart.addEventListener("click", restart);
+// ---------- relay ----------
+// The relay for the tunnel, if the user wants a particular one (their own,
+// for big transfers). Kept in this browser.
+
+const RELAY_KEY = "qrtx.relay";
+
+function relaySetting() {
+  try {
+    return localStorage.getItem(RELAY_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function showRelay() {
+  const value = relaySetting();
+  els.relayNow.className = "";
+  if (!value) {
+    els.relayNow.textContent = "auto";
+    return;
+  }
+  try {
+    const r = parseRelay(value);
+    els.relayNow.textContent = r.host + (r.token ? " · token" : "") + (r.tls ? "" : " · plain http, computers only");
+  } catch (e) {
+    els.relayNow.textContent = `invalid: ${errText(e)}`;
+    els.relayNow.className = "err";
+  }
+}
+
+els.relayForm.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const value = els.relay.value.trim();
+  if (value) {
+    try {
+      parseRelay(value);
+    } catch (e) {
+      els.relayNow.textContent = `invalid: ${errText(e)}`;
+      els.relayNow.className = "err";
+      return;
+    }
+  }
+  try {
+    if (value) localStorage.setItem(RELAY_KEY, value);
+    else localStorage.removeItem(RELAY_KEY);
+  } catch {
+    // private mode: it won't stick
+  }
+  dlog(`relay: ${value ? parseRelay(value).host : "auto"}`);
+  showRelay();
+});
+
 els.pasteForm.addEventListener("submit", (ev) => {
   ev.preventDefault();
   const text = els.paste.value.trim();
@@ -902,6 +960,8 @@ async function boot() {
     return;
   }
   dlog(`wasm ready after ${((performance.now() - t0) / 1000).toFixed(2)}s`);
+  els.relay.value = relaySetting() ?? "";
+  showRelay();
   try {
     setLogger((line) => dlog(line), "warn,iroh=debug,iroh_relay=debug,qrtx_web=debug");
   } catch (e) {

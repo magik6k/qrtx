@@ -86,6 +86,7 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y openssh-server
           gunzip -c site/dl/qrtx-linux-amd64.gz > qrtx && chmod +x qrtx
+          gunzip -c site/dl/qrtx-relay-linux-amd64.gz > qrtx-relay && chmod +x qrtx-relay
           CHROME=$(command -v google-chrome || command -v chromium) node tests/e2e.mjs ./qrtx site
       - name: Pair from WebKit (Safari's engine)
         run: |

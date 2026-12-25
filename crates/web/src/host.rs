@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{
-    Endpoint,
+    Endpoint, RelayUrl,
     endpoint::{Connection, RecvStream, SendStream},
 };
 use js_sys::{Function, Promise};
@@ -17,6 +17,7 @@ use n0_future::time::{sleep, timeout};
 use qrtx_proto::{
     ALPN_PAIR, ALPN_PIPE, DeviceMsg, HANDSHAKE, Role, Ticket, endpoint_addr,
     pairing::{Host, Peer},
+    relay::{self, RelayInfo},
     write_msg,
 };
 use serde::Serialize;
@@ -25,7 +26,10 @@ use tracing::{info, warn};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
-use crate::{CONNECT_TIMEOUT, browser_relay, emit, js_err, public_relay, to_js, transfer};
+use crate::{CONNECT_TIMEOUT, emit, home_info, js_err, page_relays, public_relay, to_js, transfer};
+
+/// Our relays as others spell them, and as we dial them.
+type OurRelays = Rc<(Vec<RelayInfo>, Vec<RelayUrl>)>;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the peer gets to show up once we've been paired.
@@ -79,11 +83,15 @@ impl Reception {
 
 struct Session {
     host: Host,
+    endpoint: Endpoint,
+    relays: OurRelays,
     on_event: Function,
     peer_tx: mpsc::Sender<Peer>,
     tunnel_tx: mpsc::Sender<Connection>,
     /// How opening the tunnel went, for whoever introduced the peer.
     tunnel: watch::Sender<Option<Result<(), String>>>,
+    /// The relay it goes through.
+    tunnel_relay: RefCell<Option<String>>,
     cancelled: Notify,
 }
 
@@ -134,14 +142,22 @@ impl Session {
     }
 
     async fn introduce(&self, send: &mut SendStream, recv: &mut RecvStream) -> Result<()> {
-        timeout(AUTH_TIMEOUT, self.host.welcome(send, recv))
-            .await
-            .context("timed out")??;
+        timeout(
+            AUTH_TIMEOUT,
+            self.host
+                .welcome(send, recv, || page_relays(&self.endpoint, &self.relays.0)),
+        )
+        .await
+        .context("timed out")??;
         self.emit("scanned", None);
-        let Some(peer) = self.host.meet(send, recv).await? else {
+        let Some(peer) = self.host.meet(recv).await? else {
             self.emit("left", None);
             return Ok(());
         };
+        // a page can't move to another relay: it waits on its home relay
+        let home = home_info(&self.endpoint, &self.relays.0);
+        let at = (!peer.dial).then(|| (self.endpoint.id(), home.clone()));
+        Host::ready(send, at).await?;
         self.peer_tx.send(peer).await.ok();
         let mut tunnel = self.tunnel.subscribe();
         let res = timeout(
@@ -153,7 +169,17 @@ impl Session {
         .clone();
         match res {
             Some(Err(message)) => bail!(message),
-            _ => write_msg(send, &DeviceMsg::Connected { direct: false }).await,
+            _ => {
+                let relay = self.tunnel_relay.borrow().clone();
+                write_msg(
+                    send,
+                    &DeviceMsg::Connected {
+                        direct: false,
+                        relay,
+                    },
+                )
+                .await
+            }
         }
     }
 }
@@ -162,7 +188,7 @@ impl Session {
 #[wasm_bindgen]
 pub struct Hosting {
     endpoint: Endpoint,
-    keep_dots: bool,
+    relays: OurRelays,
     reception: Reception,
     session: Rc<Session>,
     ticket: Ticket,
@@ -174,7 +200,7 @@ impl Hosting {
     /// `out` is what to send; without it we receive.
     pub async fn start(
         endpoint: Endpoint,
-        keep_dots: bool,
+        relays: OurRelays,
         reception: Reception,
         name: String,
         out: Option<transfer::Outgoing>,
@@ -207,10 +233,13 @@ impl Hosting {
         let (tunnel_tx, tunnel_rx) = mpsc::channel(1);
         let session = Rc::new(Session {
             host: Host::new(endpoint.id(), role, name, detail, needs_peer),
+            endpoint: endpoint.clone(),
+            relays: relays.clone(),
             on_event,
             peer_tx,
             tunnel_tx,
             tunnel: watch::Sender::new(None),
+            tunnel_relay: RefCell::new(None),
             cancelled: Notify::new(),
         });
         reception.receive_for(&endpoint, session.clone());
@@ -218,7 +247,7 @@ impl Hosting {
         Ok(Self {
             ticket: session.host.ticket(relay),
             endpoint,
-            keep_dots,
+            relays,
             reception,
             session,
             receivers: RefCell::new(Some((peer_rx, tunnel_rx))),
@@ -261,7 +290,7 @@ impl Hosting {
     /// us), `{t: "paired", name}`, then those of the transfer.
     pub fn run(&self) -> Promise {
         let receivers = self.receivers.borrow_mut().take();
-        let (endpoint, keep_dots) = (self.endpoint.clone(), self.keep_dots);
+        let (endpoint, relays) = (self.endpoint.clone(), self.relays.clone());
         let (session, reception, out) = (
             self.session.clone(),
             self.reception.clone(),
@@ -270,7 +299,7 @@ impl Hosting {
         future_to_promise(async move {
             let (peers, tunnels) = receivers.ok_or_else(|| js_err(anyhow!("already running")))?;
             let res = tokio::select! {
-                res = transfer(&session, &endpoint, keep_dots, out.as_ref().as_ref(), peers, tunnels) => res,
+                res = transfer(&session, &endpoint, &relays.1, out.as_ref().as_ref(), peers, tunnels) => res,
                 _ = session.cancelled.notified() => Err(anyhow!("cancelled")),
             };
             if let Err(err) = &res {
@@ -301,7 +330,7 @@ impl Hosting {
 async fn transfer(
     session: &Session,
     endpoint: &Endpoint,
-    keep_dots: bool,
+    ours: &[RelayUrl],
     out: Option<&transfer::Outgoing>,
     mut peers: mpsc::Receiver<Peer>,
     mut tunnels: mpsc::Receiver<Connection>,
@@ -309,8 +338,13 @@ async fn transfer(
     let peer = peers.recv().await.context("pairing stopped")?;
     info!("paired with {} ({})", peer.label(), peer.role);
     session.emit("paired", Some(&peer.name));
+    let tunnel_relay = match peer.dial {
+        true => peer.relay.as_ref().map(|r| r.host()),
+        false => home_info(endpoint, &session.relays.0).map(|r| r.host()),
+    };
+    *session.tunnel_relay.borrow_mut() = tunnel_relay;
     let (conn, mut send, mut recv) = if peer.dial {
-        let conn = dial(endpoint, &peer, keep_dots).await?;
+        let conn = dial(endpoint, &peer, ours).await?;
         let (mut send, recv) = conn.open_bi().await?;
         send.write_all(&HANDSHAKE).await?;
         (conn, send, recv)
@@ -334,8 +368,12 @@ async fn transfer(
     }
 }
 
-async fn dial(endpoint: &Endpoint, peer: &Peer, keep_dots: bool) -> Result<Connection> {
-    let relay = peer.relay.clone().map(|r| browser_relay(r, keep_dots));
+async fn dial(endpoint: &Endpoint, peer: &Peer, ours: &[RelayUrl]) -> Result<Connection> {
+    let relay = peer
+        .relay
+        .as_ref()
+        .map(|r| relay::dial_url(r, ours))
+        .transpose()?;
     let addr = endpoint_addr(peer.id, relay);
     let mut last_err = anyhow!("no attempts made");
     for attempt in 0..4 {

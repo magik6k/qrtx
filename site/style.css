@@ -284,10 +284,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 .snippet .tools { display: flex; align-items: center; gap: 14px; }
 .snippet .tools .size { margin-left: auto; }
 
-#paste-box { margin-top: 14px; color: var(--muted); font-size: 15px; }
-#paste-box summary { cursor: pointer; padding: 4px 0; }
-#paste-form { display: flex; gap: 8px; margin-top: 8px; }
-#paste {
+#paste-box, #relay-box { margin-top: 14px; color: var(--muted); font-size: 15px; }
+#relay-box { margin-top: 6px; }
+#paste-box summary, #relay-box summary { cursor: pointer; padding: 4px 0; }
+#relay-now { font-family: var(--mono); font-size: 14px; }
+#relay-now.err { color: var(--err, #c33); }
+#relay-box .note { margin: 6px 0 0; }
+#paste-form, #relay-form { display: flex; gap: 8px; margin-top: 8px; }
+#paste, #relay {
   flex: 1;
   min-width: 0;
   font: 14px var(--mono);

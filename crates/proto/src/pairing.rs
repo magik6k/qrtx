@@ -9,17 +9,24 @@ use iroh::{
     endpoint::{RecvStream, SendStream},
 };
 
-use crate::{DeviceMsg, PhoneMsg, Role, Ticket, decode_id, read_msg, secret_matches, write_msg};
+use crate::{
+    DeviceMsg, PhoneMsg, Role, Ticket, decode_id, encode_id, read_msg,
+    relay::{RelayInfo, Relays},
+    secret_matches, write_msg,
+};
 
 /// The other end of the tunnel, as introduced to us.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub id: EndpointId,
-    pub relay: Option<RelayUrl>,
+    /// With `dial`: where to dial them.
+    pub relay: Option<RelayInfo>,
     pub name: String,
     pub role: Role,
     /// Whether we dial them (otherwise they dial us).
     pub dial: bool,
+    /// Otherwise, the relay to wait for them on (if not our home relay).
+    pub via: Option<RelayInfo>,
 }
 
 impl Peer {
@@ -72,8 +79,14 @@ impl Host {
     }
 
     /// First half of a pairing session: the other side proves it has the code,
-    /// we say who we are. Callers should put a timeout on this.
-    pub async fn welcome(&self, send: &mut SendStream, recv: &mut RecvStream) -> Result<()> {
+    /// we say who we are and what relays we see. Callers should put a timeout
+    /// on this.
+    pub async fn welcome(
+        &self,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        relays: impl FnOnce() -> Relays,
+    ) -> Result<()> {
         let Some(PhoneMsg::Auth { secret }) = read_msg(recv).await? else {
             bail!("expected auth message");
         };
@@ -91,14 +104,16 @@ impl Host {
             name: self.name.clone(),
             detail: self.detail.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
+            relays: relays(),
         };
         write_msg(send, &welcome).await
     }
 
     /// Second half: wait to be introduced to a peer. `None` if the other side
     /// went away without doing so; we can then be scanned again. There's no
-    /// timeout, the user may still be looking for the second code.
-    pub async fn meet(&self, send: &mut SendStream, recv: &mut RecvStream) -> Result<Option<Peer>> {
+    /// timeout, the user may still be looking for the second code. Answer
+    /// with [`Host::ready`] once set up.
+    pub async fn meet(&self, recv: &mut RecvStream) -> Result<Option<Peer>> {
         let Ok(Some(msg)) = read_msg::<PhoneMsg>(recv).await else {
             return Ok(None);
         };
@@ -108,23 +123,37 @@ impl Host {
             role,
             name,
             dial,
+            via,
         } = msg
         else {
             bail!("expected pair message");
         };
+        if let Some(relay) = &relay {
+            relay.relay_url().context("invalid peer relay")?;
+        }
         let peer = Peer {
             id: decode_id(&id).context("invalid peer id")?,
-            relay: relay
-                .map(|r| r.parse::<RelayUrl>())
-                .transpose()
-                .context("invalid peer relay")?,
+            relay,
             name,
             role,
             dial,
+            via: via.filter(|_| !dial),
         };
         self.settle(peer.clone())?;
-        write_msg(send, &DeviceMsg::Ready).await?;
         Ok(Some(peer))
+    }
+
+    /// Tell whoever paired us that we're on it: dialing, or waiting for the
+    /// peer as `at` (an endpoint id and its relay).
+    pub async fn ready(
+        send: &mut SendStream,
+        at: Option<(EndpointId, Option<RelayInfo>)>,
+    ) -> Result<()> {
+        let (id, relay) = match at {
+            Some((id, relay)) => (Some(encode_id(&id)), relay),
+            None => (None, None),
+        };
+        write_msg(send, &DeviceMsg::Ready { id, relay }).await
     }
 
     /// Check that a peer fits and make it ours. Works once.
@@ -170,6 +199,7 @@ mod tests {
             name: "peer".into(),
             role,
             dial,
+            via: None,
         }
     }
 

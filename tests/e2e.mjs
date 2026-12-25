@@ -130,7 +130,12 @@ export async function startChrome(video) {
     "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
     `--user-data-dir=${profile}`, "--remote-debugging-port=0",
     "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+    // proxy auto-detection can hold up the first request for half a minute
+    "--no-proxy-server",
     ...(video ? [`--use-file-for-fake-video-capture=${video}`] : []),
+    // more flags: space-separated, or a JSON array
+    ...(process.env.CHROME_ARGS?.startsWith("[") ? JSON.parse(process.env.CHROME_ARGS)
+      : (process.env.CHROME_ARGS ?? "").split(" ").filter(Boolean)),
     "about:blank",
   ];
   const proc = spawn(CHROME, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -178,8 +183,15 @@ export async function startChrome(video) {
   await send("Runtime.enable");
   await send("Page.enable");
   const close = () => { ws.close(); proc.kill("SIGKILL"); };
+  // iroh gives its relay probes 3s; some networks take longer to set up the
+  // first connection to a host (and an aborted probe starts over next time)
+  await evaluate(`Promise.all(${JSON.stringify(RELAY_PINGS)}.map((u) =>
+    fetch(u, { signal: AbortSignal.timeout(20000) }).catch(() => {})))`).catch(() => {});
   return { send, evaluate, close };
 }
+
+const RELAY_PINGS = ["aps1-1", "euc1-1", "use1-1", "usw1-1"]
+  .map((r) => `https://${r}.relay.n0.iroh.link/ping`);
 
 export async function waitForPairing(chrome) {
   const start = Date.now();
@@ -566,10 +578,10 @@ async function pipeCompatScenario(site) {
 }
 
 /** Run qrtx without waiting for a QR code (e.g. with --connect). */
-function runDevice(name, args, site, { stdin = "ignore", cwd } = {}) {
+function runDevice(name, args, site, { stdin = "ignore", cwd, env = {} } = {}) {
   const proc = spawn(QRTX, args, {
     cwd,
-    env: { ...process.env, QRTX_SITE: site, QRTX_NAME: name, RUST_LOG: process.env.RUST_LOG ?? "warn" },
+    env: { ...process.env, QRTX_SITE: site, QRTX_NAME: name, RUST_LOG: process.env.RUST_LOG ?? "warn", ...env },
     stdio: [stdin === "ignore" ? "ignore" : "pipe", "pipe", "pipe"],
   });
   cleanups.push(() => proc.kill("SIGKILL"));
@@ -578,6 +590,100 @@ function runDevice(name, args, site, { stdin = "ignore", cwd } = {}) {
   proc.stderr.on("data", (d) => (dev.stderr += d));
   dev.exited = new Promise((resolve) => proc.on("exit", resolve));
   return dev;
+}
+
+// ---------- our own relay ----------
+
+const RELAY_BIN = path.resolve(process.env.QRTX_RELAY_BIN ?? path.join(path.dirname(QRTX), "qrtx-relay"));
+
+/** qrtx-relay on localhost, plain HTTP. */
+async function startRelay(args) {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const proc = spawn(RELAY_BIN, ["--tls", "none", "--http", `127.0.0.1:${port}`, "--quic", "off",
+    "--state-dir", path.join(tmp, `relay-${port}`), ...args], { stdio: ["ignore", "ignore", "pipe"] });
+  cleanups.push(() => proc.kill("SIGKILL"));
+  const relay = { addr: `127.0.0.1:${port}`, proc, log: "" };
+  proc.stderr.on("data", (d) => (relay.log += d));
+  await withTimeout((async () => {
+    while (!relay.log.includes("relay on")) {
+      if (proc.exitCode !== null) throw new Error(`qrtx-relay exited:\n${relay.log}`);
+      await sleep(100);
+    }
+  })(), 10_000, "qrtx-relay to start");
+  return relay;
+}
+
+async function relayScenario(site) {
+  log("== our own relay: tunnels go through it with its token, within its limits");
+  const relay = await startRelay(["--token", "e2e-token", "--session-limit", "2MiB", "--daily-limit", "100MiB"]);
+  const dir = path.join(tmp, "relay");
+  mkdirSync(dir);
+  // no direct paths: everything has to go through a relay
+  const env = { QRTX_RELAY_ONLY: "1" };
+  const devices = async (label, size, relayArg, pair) => {
+    const payload = randomBytes(size);
+    const file = path.join(dir, `${label}.bin`);
+    writeFileSync(file, payload);
+    const out = path.join(dir, `${label}.got`);
+    const with_ = { env: { ...env, ...(relayArg ? { QRTX_RELAY: relayArg } : {}) } };
+    const receiver = await startDevice(`e2e-${label}-recv`, ["recv", out], site, with_);
+    const sender = await pair(receiver, file, with_);
+    const codes = await withTimeout(Promise.all([sender.exited, receiver.exited]), 90_000, `${label} transfer`);
+    const ok = codes.every((c) => c === 0) && existsSync(out) && readFileSync(out).equals(payload);
+    return { ok, codes, out: `${receiver.stderr}\n${sender.stderr}`, receiver, sender };
+  };
+  const viaConnect = (receiver, file, opts) => {
+    const ticket = receiver.stderr.match(/qrtx send FILES\.\.\. --connect (\S+)/)?.[1];
+    if (!ticket) throw new Error(`no --connect hint printed:\n${receiver.stderr}`);
+    return runDevice(`${receiver.name}-sender`, ["send", file, "--connect", ticket], site, opts);
+  };
+  const via = `via relay ${relay.addr}`;
+  const token = `${relay.addr}?token=e2e-token`;
+
+  let r = await devices("relay-small", 1_000_000, token, viaConnect);
+  if (!r.ok || !r.receiver.stderr.includes(via) || !r.sender.stderr.includes(via)) {
+    throw new Error(`expected a transfer ${via}: exit codes ${r.codes}\n${r.out}\n--- relay ---\n${relay.log}`);
+  }
+  log("ok: --relay carried a relay-only transfer");
+
+  r = await devices("relay-big", 5_000_000, token, viaConnect);
+  if (r.ok || !relay.log.includes("cut a connection: this session used up its 2 MiB")
+    || !/refused us: this session used up its 2 MiB|which may have cut it off/.test(r.out)) {
+    throw new Error(`expected the relay to cut off 5 MB at 2 MiB: exit codes ${r.codes}\n${r.out}\n--- relay ---\n${relay.log}`);
+  }
+  log("ok: a transfer over the session limit was cut off, and the devices said why");
+
+  r = await devices("relay-token", 200_000, `${relay.addr}?token=nope`, viaConnect);
+  if (!r.ok || !/can't use relay [^:]+:\d+: refused: this relay only serves qrtx/.test(r.out) || r.out.includes(via)) {
+    throw new Error(`expected a wrong token to be refused, and the usual relays used: exit codes ${r.codes}\n${r.out}`);
+  }
+  log("ok: a wrong token is refused, the tunnel goes through the usual relays instead");
+
+  // the page pairs them, with the relay set on the page (the devices don't know it)
+  r = await devices("relay-page", 1_000_000, null, async (receiver, file, opts) => {
+    const sender = await startDevice(`${receiver.name}-sender`, ["send", file], site, opts);
+    const chrome = await startChrome(null);
+    try {
+      await chrome.send("Page.navigate", { url: site });
+      await withTimeout((async () => { while (!(await chrome.evaluate("!!window.qrtx").catch(() => false))) await sleep(100); })(), 20_000, "page load");
+      await chrome.evaluate(`(() => {
+        document.querySelector("#relay").value = ${JSON.stringify(token)};
+        document.querySelector("#relay-form").requestSubmit();
+      })()`);
+      const shown = await chrome.evaluate(`document.querySelector("#relay-now").textContent`);
+      if (shown !== `${relay.addr} · token · plain http, computers only`) throw new Error(`relay setting shows ${JSON.stringify(shown)}`);
+      await chrome.evaluate(`window.qrtx.addTicket(${JSON.stringify(receiver.url)}); window.qrtx.addTicket(${JSON.stringify(sender.url)});`);
+      const s = await waitForPairing(chrome);
+      if (!s.slots.every(([, label]) => label === `linked · ${relay.addr}`)) throw new Error(`slots say ${JSON.stringify(s.slots)}`);
+    } finally {
+      chrome.close();
+    }
+    return sender;
+  });
+  if (!r.ok || !r.receiver.stderr.includes(via) || !r.sender.stderr.includes(via)) {
+    throw new Error(`expected the page's relay to carry the tunnel: exit codes ${r.codes}\n${r.out}`);
+  }
+  log("ok: the relay set on the page carried the tunnel");
 }
 
 async function connectScenario(site) {
@@ -827,6 +933,7 @@ const scenarios = {
   update: updateScenario,
   "web-send": webSendScenario, "web-recv": webRecvScenario, "web-web": webWebScenario,
   connect: connectScenario,
+  relay: relayScenario,
   compat: pipeCompatScenario,
   files: filesScenario, "phone-recv": phoneRecvScenario, "phone-send": phoneSendScenario,
   curl: curlScenario, tcp: tcpScenario, pipe: pipeScenario, roles: wrongRolesScenario,

@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 qrtx-proto.workspace = true
-iroh = { workspace = true, features = ["tls-ring", "portmapper", "fast-apple-datapath"] }
+iroh = { workspace = true, features = ["tls-ring", "portmapper", "fast-apple-datapath", "unstable-net-report"] }
 n0-future.workspace = true
 anyhow.workspace = true
 tokio = { version = "1", features = ["full"] }

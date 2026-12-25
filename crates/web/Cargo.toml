@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 qrtx-proto.workspace = true
-iroh = { workspace = true, features = ["tls-ring"] }
+iroh = { workspace = true, features = ["tls-ring", "unstable-net-report"] }
 n0-future.workspace = true
 anyhow.workspace = true
 serde.workspace = true

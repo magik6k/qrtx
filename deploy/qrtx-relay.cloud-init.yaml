@@ -1,0 +1,115 @@
+#cloud-config
+# Turns a fresh Debian VM into the qrtx relay (relay.qrtx.lol):
+#
+#   aurora vm new qrtx-relay --type A1 --image debian:13 --public-ip \
+#       --cloud-init deploy/qrtx-relay.cloud-init.yaml
+#
+# qrtx-relay comes from the site (checked against its SHA256SUMS), and is
+# updated from there every few minutes, so deploying the site updates it.
+# It needs TCP 80 and 443 and UDP 7842, and gets its certificate once the
+# hostname below points at the public IP below. For your own relay, change
+# /etc/qrtx-relay.env (and the site in qrtx-relay-update if you self-host).
+
+package_update: true
+packages: [curl, ca-certificates]
+
+write_files:
+  - path: /etc/qrtx-relay.env
+    permissions: "0644"
+    content: |
+      # the token is baked into qrtx (crates/proto/src/relay.rs); several: a,b
+      QRTX_RELAY_TOKENS=wNlfS_KeJEH07kYCeT_s_B5ehZtAyj_A
+      QRTX_RELAY_HOSTNAME=relay.qrtx.lol
+      QRTX_RELAY_PUBLIC_IP=84.239.100.165
+      QRTX_RELAY_SESSION_LIMIT=1GB
+      QRTX_RELAY_DAILY_LIMIT=10GB
+      QRTX_RELAY_STATE_DIR=/var/lib/qrtx-relay
+      RUST_LOG=info,iroh_relay=warn
+
+  - path: /etc/systemd/system/qrtx-relay.service
+    content: |
+      [Unit]
+      Description=qrtx relay (iroh)
+      After=network-online.target
+      Wants=network-online.target
+      ConditionPathExists=/usr/local/bin/qrtx-relay
+
+      [Service]
+      EnvironmentFile=/etc/qrtx-relay.env
+      ExecStart=/usr/local/bin/qrtx-relay
+      Restart=always
+      RestartSec=2
+      DynamicUser=yes
+      StateDirectory=qrtx-relay
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /usr/local/sbin/qrtx-relay-update
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Installs the site's current qrtx-relay if it's not the one running.
+      set -eu
+      SITE=https://qrtx.lol
+      case $(uname -m) in
+          x86_64) arch=amd64 ;;
+          aarch64 | arm64) arch=arm64 ;;
+          *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+      esac
+      name=qrtx-relay-linux-$arch.gz
+      tmp=$(mktemp -d)
+      trap 'rm -rf "$tmp"' EXIT
+      curl -fsS --retry 3 -o "$tmp/SHA256SUMS" "$SITE/dl/SHA256SUMS"
+      want=$(awk -v f="$name" '$2 == f { print $1 }' "$tmp/SHA256SUMS")
+      [ -n "$want" ] || { echo "$name is not published yet" >&2; exit 0; }
+      if [ -x /usr/local/bin/qrtx-relay ] && [ "$(cat /var/lib/qrtx-relay.sha256 2>/dev/null)" = "$want" ]; then
+          exit 0
+      fi
+      curl -fsS --retry 3 -o "$tmp/$name" "$SITE/dl/$name"
+      echo "$want  $tmp/$name" | sha256sum -c --quiet -
+      gunzip -c "$tmp/$name" >"$tmp/qrtx-relay"
+      chmod 755 "$tmp/qrtx-relay"
+      "$tmp/qrtx-relay" --version
+      mv "$tmp/qrtx-relay" /usr/local/bin/qrtx-relay
+      echo "$want" >/var/lib/qrtx-relay.sha256
+      echo "installed qrtx-relay $want"
+      systemctl restart qrtx-relay.service
+
+  - path: /etc/systemd/system/qrtx-relay-update.service
+    content: |
+      [Unit]
+      Description=Update qrtx-relay from the site
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/qrtx-relay-update
+
+  - path: /etc/systemd/system/qrtx-relay-update.timer
+    content: |
+      [Unit]
+      Description=Update qrtx-relay from the site
+
+      [Timer]
+      OnBootSec=30s
+      OnUnitActiveSec=5min
+      RandomizedDelaySec=30s
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable qrtx-relay.service
+  - systemctl enable --now qrtx-relay-update.timer
+  - systemctl start --no-block qrtx-relay-update.service

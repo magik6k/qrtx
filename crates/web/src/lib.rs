@@ -14,13 +14,15 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{
-    Endpoint, RelayMode, RelayUrl,
+    Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use n0_future::time::{Instant, timeout};
 use qrtx_proto::{
-    ALPN_PAIR, ALPN_PIPE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket, encode_id, endpoint_addr,
-    read_msg, write_msg,
+    ALPN_PAIR, ALPN_PIPE, DeviceMsg, HANDSHAKE, PhoneMsg, Role, Ticket, decode_id, encode_id,
+    endpoint_addr, read_msg,
+    relay::{self, RelayInfo, Relays},
+    write_msg,
 };
 use serde::Serialize;
 use tracing::{info, warn};
@@ -127,6 +129,70 @@ fn public_relay(endpoint: &Endpoint) -> Option<RelayUrl> {
     Some(canonical.unwrap_or(ours))
 }
 
+/// The relays a page uses: n0's and the qrtx relay. Returns the map (spelled
+/// for the browser), how others spell them, and the browser spellings again.
+fn our_relays(keep_dots: bool) -> Result<(RelayMap, Vec<RelayInfo>, Vec<RelayUrl>)> {
+    let n0 = iroh::defaults::prod::default_relay_map().urls::<Vec<RelayUrl>>();
+    let mut public: Vec<RelayInfo> = n0.iter().map(RelayInfo::new).collect();
+    let mut local: Vec<RelayUrl> = n0
+        .into_iter()
+        .map(|u| browser_relay(u, keep_dots))
+        .collect();
+    let map = RelayMap::from_iter(local.iter().cloned());
+    if let Some(qrtx) = RelayInfo::qrtx() {
+        let url = qrtx.relay_url()?;
+        map.insert(url.clone(), std::sync::Arc::new(qrtx.config()?));
+        local.push(url);
+        public.push(qrtx);
+    }
+    Ok((map, public, local))
+}
+
+/// What a page tells about its relays: it can only be reached on its home
+/// relay, and only over TLS.
+fn page_relays(endpoint: &Endpoint, public: &[RelayInfo]) -> Relays {
+    let home = public_relay(endpoint);
+    relay::report(endpoint, home.as_ref(), public, None, false, false)
+}
+
+fn home_info(endpoint: &Endpoint, public: &[RelayInfo]) -> Option<RelayInfo> {
+    let home = public_relay(endpoint)?;
+    Some(
+        public
+            .iter()
+            .find(|r| relay::same_relay(&r.url, home.as_str()))
+            .cloned()
+            .unwrap_or_else(|| RelayInfo::new(&home)),
+    )
+}
+
+fn custom_relay(input: Option<String>) -> Result<Option<RelayInfo>> {
+    input
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| RelayInfo::custom(&s, None))
+        .transpose()
+}
+
+#[derive(Serialize)]
+struct RelaySetting {
+    url: String,
+    host: String,
+    token: bool,
+    tls: bool,
+}
+
+/// Check a relay someone typed in: `{url, host, token, tls}`, or throws.
+#[wasm_bindgen(js_name = parseRelay)]
+pub fn parse_relay(input: &str) -> Result<JsValue, JsValue> {
+    let r = RelayInfo::custom(input, None).map_err(js_err)?;
+    Ok(to_js(&RelaySetting {
+        tls: r.url.starts_with("https://"),
+        host: r.host(),
+        token: r.token.is_some(),
+        url: r.url,
+    }))
+}
+
 fn js_err(err: anyhow::Error) -> JsValue {
     JsError::new(&format!("{err:#}")).into()
 }
@@ -184,20 +250,18 @@ pub struct Node {
     endpoint: Endpoint,
     keep_dots: bool,
     reception: host::Reception,
+    /// Our relays as others spell them, and as we dial them.
+    relays: Rc<(Vec<RelayInfo>, Vec<RelayUrl>)>,
 }
 
 #[wasm_bindgen]
 impl Node {
     /// `keep_dots` keeps relay hostnames as iroh has them (for diagnosis).
     pub async fn create(keep_dots: bool) -> Result<Node, JsValue> {
-        let relays: Vec<RelayUrl> = iroh::defaults::prod::default_relay_map()
-            .urls::<Vec<_>>()
-            .into_iter()
-            .map(|u| browser_relay(u, keep_dots))
-            .collect();
+        let (map, public, local) = our_relays(keep_dots).map_err(js_err)?;
         info!(
             "binding endpoint, relays: {}",
-            relays
+            local
                 .iter()
                 .map(|r| r.to_string())
                 .collect::<Vec<_>>()
@@ -205,7 +269,7 @@ impl Node {
         );
         let started = Instant::now();
         let endpoint = Endpoint::builder(presets::N0)
-            .relay_mode(RelayMode::custom(relays))
+            .relay_mode(RelayMode::Custom(map))
             .bind()
             .await
             .map_err(|e| {
@@ -240,6 +304,7 @@ impl Node {
             endpoint,
             keep_dots,
             reception: Default::default(),
+            relays: Rc::new((public, local)),
         })
     }
 
@@ -253,14 +318,14 @@ impl Node {
         items: Option<js_sys::Array>,
         on_event: js_sys::Function,
     ) -> js_sys::Promise {
-        let (endpoint, keep_dots) = (self.endpoint.clone(), self.keep_dots);
+        let (endpoint, relays) = (self.endpoint.clone(), self.relays.clone());
         let reception = self.reception.clone();
         future_to_promise(async move {
             let out = items
                 .map(|items| transfer::Outgoing::from_js(&items))
                 .transpose()
                 .map_err(js_err)?;
-            host::Hosting::start(endpoint, keep_dots, reception, name, out, on_event)
+            host::Hosting::start(endpoint, relays, reception, name, out, on_event)
                 .await
                 .map(JsValue::from)
                 .map_err(js_err)
@@ -319,6 +384,9 @@ struct Inner {
     name: String,
     detail: String,
     version: String,
+    relays: Relays,
+    /// Where it waits for the tunnel, once paired as the acceptor.
+    spot: RefCell<Option<(EndpointId, Option<RelayInfo>)>>,
 }
 
 /// An authenticated pairing session with one device.
@@ -367,13 +435,14 @@ impl Device {
         let reply = timeout(REPLY_TIMEOUT, read_msg::<DeviceMsg>(&mut recv))
             .await
             .context("the device did not answer")??;
-        let (role, name, detail, version) = match reply {
+        let (role, name, detail, version, relays) = match reply {
             Some(DeviceMsg::Welcome {
                 role,
                 name,
                 detail,
                 version,
-            }) => (role, name, detail, version),
+                relays,
+            }) => (role, name, detail, version, relays),
             Some(DeviceMsg::Error { message }) => bail!(message),
             Some(other) => bail!("unexpected reply {other:?}"),
             None => bail!("the device hung up"),
@@ -398,6 +467,8 @@ impl Device {
                 name,
                 detail,
                 version,
+                relays,
+                spot: RefCell::new(None),
             }),
         })
     }
@@ -428,6 +499,44 @@ impl Device {
             None => bail!("the device hung up"),
         }
     }
+
+    /// Introduce `msg`'s peer; for an acceptor, remember where it waits.
+    async fn introduce(&self, msg: PhoneMsg) -> Result<()> {
+        let accepting = matches!(msg, PhoneMsg::Pair { dial: false, .. });
+        let reply = self
+            .with_streams(async |send, recv| {
+                write_msg(send, &msg).await?;
+                Self::reply(recv, REPLY_TIMEOUT).await
+            })
+            .await?;
+        let DeviceMsg::Ready { id, relay } = reply else {
+            bail!("unexpected reply {reply:?}");
+        };
+        if accepting {
+            let t = &self.inner.ticket;
+            let id = id.map(|id| decode_id(&id)).transpose()?.unwrap_or(t.id);
+            let relay = relay.or_else(|| t.relay.as_ref().map(RelayInfo::new));
+            info!(
+                "device {}: waits for the tunnel on {} as [{}]",
+                t.id.fmt_short(),
+                relay.as_ref().map_or("?".into(), |r| r.host()),
+                id.fmt_short()
+            );
+            *self.inner.spot.borrow_mut() = Some((id, relay));
+        }
+        Ok(())
+    }
+
+    /// Where the tunnel to this device goes: where it said it waits, or the
+    /// address in its code.
+    fn tunnel_addr(&self) -> (EndpointId, Option<RelayInfo>) {
+        let t = &self.inner.ticket;
+        self.inner
+            .spot
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| (t.id, t.relay.as_ref().map(RelayInfo::new)))
+    }
 }
 
 #[wasm_bindgen]
@@ -445,40 +554,59 @@ impl Device {
         })
     }
 
-    /// Tell this device about `peer`. Resolves once the device has accepted.
-    pub fn pair(&self, peer: &Device, dial: bool) -> js_sys::Promise {
+    /// Tell this device about `peer`. Introduce the acceptor (`dial` false)
+    /// first: it waits on the relay that suits both, `relay` (a relay the
+    /// user picked, see [`parse_relay`]) if possible; the dialer is then told
+    /// to go there. Resolves once the device has accepted.
+    pub fn pair(&self, peer: &Device, dial: bool, relay: Option<String>) -> js_sys::Promise {
         let this = self.clone();
-        let p = &peer.inner;
-        let msg = PhoneMsg::Pair {
-            id: encode_id(&p.ticket.id),
-            relay: p.ticket.relay.as_ref().map(|r| r.to_string()),
-            role: p.role,
-            name: p.name.clone(),
-            dial,
-        };
+        let peer = peer.clone();
         future_to_promise(async move {
-            this.with_streams(async |send, recv| {
-                write_msg(send, &msg).await?;
-                match Self::reply(recv, REPLY_TIMEOUT).await? {
-                    DeviceMsg::Ready => Ok(()),
-                    other => bail!("unexpected reply {other:?}"),
-                }
-            })
-            .await
-            .map_err(js_err)?;
+            let res = async {
+                let p = &peer.inner;
+                let msg = if dial {
+                    let (id, relay) = peer.tunnel_addr();
+                    PhoneMsg::Pair {
+                        id: encode_id(&id),
+                        relay,
+                        role: p.role,
+                        name: p.name.clone(),
+                        dial,
+                        via: None,
+                    }
+                } else {
+                    let custom = custom_relay(relay)?;
+                    let via = relay::choose(custom.as_ref(), &this.inner.relays, &p.relays);
+                    if let Some(via) = &via {
+                        info!("tunnel relay: {}", via.host());
+                    }
+                    PhoneMsg::Pair {
+                        id: encode_id(&p.ticket.id),
+                        relay: p.ticket.relay.as_ref().map(RelayInfo::new),
+                        role: p.role,
+                        name: p.name.clone(),
+                        dial,
+                        via,
+                    }
+                };
+                this.introduce(msg).await
+            }
+            .await;
+            res.map_err(js_err)?;
             Ok(JsValue::TRUE)
         })
     }
 
-    /// Resolves to `{direct}` once the device reports the tunnel is up.
+    /// Resolves to `{direct, relay}` once the device reports the tunnel is
+    /// up; `relay` is the host it goes through, unless it's direct.
     #[wasm_bindgen(js_name = waitConnected)]
     pub fn wait_connected(&self) -> js_sys::Promise {
         let this = self.clone();
         future_to_promise(async move {
-            let direct = this
+            let (direct, relay) = this
                 .with_streams(
                     async |_send, recv| match Self::reply(recv, TUNNEL_TIMEOUT).await? {
-                        DeviceMsg::Connected { direct } => Ok(direct),
+                        DeviceMsg::Connected { direct, relay } => Ok((direct, relay)),
                         other => bail!("unexpected reply {other:?}"),
                     },
                 )
@@ -487,8 +615,9 @@ impl Device {
             #[derive(Serialize)]
             struct Connected {
                 direct: bool,
+                relay: Option<String>,
             }
-            Ok(to_js(&Connected { direct }))
+            Ok(to_js(&Connected { direct, relay }))
         })
     }
 
@@ -500,30 +629,40 @@ impl Device {
     }
 
     /// Make this page the device's peer, calling itself `name`. `role` is what
-    /// we do: `"recv"` (the device sends to us) or `"send"`. We'll dial.
+    /// we do: `"recv"` (the device sends to us) or `"send"`. We'll dial, via
+    /// `relay` (see [`Device::pair`]) if possible.
     #[wasm_bindgen(js_name = pairWithUs)]
-    pub fn pair_with_us(&self, node: &Node, name: String, role: JsValue) -> js_sys::Promise {
+    pub fn pair_with_us(
+        &self,
+        node: &Node,
+        name: String,
+        role: JsValue,
+        relay: Option<String>,
+    ) -> js_sys::Promise {
         let this = self.clone();
-        let endpoint = node.endpoint.clone();
+        let (endpoint, relays) = (node.endpoint.clone(), node.relays.clone());
         future_to_promise(async move {
-            let role: Role =
-                serde_wasm_bindgen::from_value(role).map_err(|e| js_err(anyhow!("{e}")))?;
-            let msg = PhoneMsg::Pair {
-                id: encode_id(&endpoint.id()),
-                relay: public_relay(&endpoint).map(|r| r.to_string()),
-                role,
-                name,
-                dial: false,
-            };
-            this.with_streams(async |send, recv| {
-                write_msg(send, &msg).await?;
-                match Self::reply(recv, REPLY_TIMEOUT).await? {
-                    DeviceMsg::Ready => Ok(()),
-                    other => bail!("unexpected reply {other:?}"),
+            let res = async {
+                let role: Role =
+                    serde_wasm_bindgen::from_value(role).map_err(|e| anyhow!("{e}"))?;
+                let custom = custom_relay(relay)?;
+                let ours = page_relays(&endpoint, &relays.0);
+                let via = relay::choose(custom.as_ref(), &this.inner.relays, &ours);
+                if let Some(via) = &via {
+                    info!("tunnel relay: {}", via.host());
                 }
-            })
-            .await
-            .map_err(js_err)?;
+                let msg = PhoneMsg::Pair {
+                    id: encode_id(&endpoint.id()),
+                    relay: home_info(&endpoint, &relays.0),
+                    role,
+                    name,
+                    dial: false,
+                    via,
+                };
+                this.introduce(msg).await
+            }
+            .await;
+            res.map_err(js_err)?;
             Ok(JsValue::TRUE)
         })
     }
@@ -531,10 +670,10 @@ impl Device {
     /// Receive what the device sends; see [`transfer::receive`] for the events.
     pub fn receive(&self, node: &Node, on_event: js_sys::Function) -> js_sys::Promise {
         let this = self.clone();
-        let (endpoint, keep_dots) = (node.endpoint.clone(), node.keep_dots);
+        let (endpoint, relays) = (node.endpoint.clone(), node.relays.clone());
         future_to_promise(async move {
             let res = async {
-                let (conn, mut send, mut recv) = this.open_tunnel(&endpoint, keep_dots).await?;
+                let (conn, mut send, mut recv) = this.open_tunnel(&endpoint, &relays.1).await?;
                 let bytes = transfer::receive(&mut send, &mut recv, &on_event).await?;
                 conn.close(0u32.into(), b"done");
                 anyhow::Ok(bytes)
@@ -552,11 +691,11 @@ impl Device {
         on_event: js_sys::Function,
     ) -> js_sys::Promise {
         let this = self.clone();
-        let (endpoint, keep_dots) = (node.endpoint.clone(), node.keep_dots);
+        let (endpoint, relays) = (node.endpoint.clone(), node.relays.clone());
         future_to_promise(async move {
             let res = async {
                 let out = transfer::Outgoing::from_js(&items)?;
-                let (conn, mut send, mut recv) = this.open_tunnel(&endpoint, keep_dots).await?;
+                let (conn, mut send, mut recv) = this.open_tunnel(&endpoint, &relays.1).await?;
                 let bytes = transfer::send(&mut send, &mut recv, &out, &on_event).await?;
                 conn.close(0u32.into(), b"done");
                 anyhow::Ok(bytes)
@@ -586,10 +725,16 @@ impl Device {
     async fn open_tunnel(
         &self,
         endpoint: &Endpoint,
-        keep_dots: bool,
+        ours: &[RelayUrl],
     ) -> Result<(Connection, SendStream, RecvStream)> {
-        let t = &self.inner.ticket;
-        let addr = endpoint_addr(t.id, t.relay.clone().map(|r| browser_relay(r, keep_dots)));
+        let (id, relay) = self.tunnel_addr();
+        info!(
+            "opening the tunnel to [{}] via {}",
+            id.fmt_short(),
+            relay.as_ref().map_or("?".into(), |r| r.host())
+        );
+        let relay = relay.map(|r| relay::dial_url(&r, ours)).transpose()?;
+        let addr = endpoint_addr(id, relay);
         let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(addr, ALPN_PIPE))
             .await
             .context("timed out opening the transfer")?
