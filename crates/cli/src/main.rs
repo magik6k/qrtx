@@ -590,8 +590,9 @@ fn main() -> Result<()> {
         return exec_ssh(&cli, ssh_args.unwrap_or_else(|| args.clone()));
     }
     let filter = match cli.verbose {
-        // iroh's network probing warns about things users can't act on
-        0 => "warn,iroh::net_report=error,portmapper=error",
+        // iroh's network probing warns about things users can't act on, and
+        // its relay client about throttling as if they ran the relay
+        0 => "warn,iroh::net_report=error,portmapper=error,iroh::socket::transports::relay=error",
         1 => "info,qrtx=debug",
         _ => "debug",
     };

@@ -144,7 +144,13 @@ impl RelayInfo {
         let token = token
             .map(str::to_owned)
             .or(in_url)
-            .filter(|t| !t.is_empty());
+            .filter(|t| !t.is_empty())
+            // naming the qrtx relay itself needs no token
+            .or_else(|| {
+                RelayInfo::qrtx()
+                    .filter(|q| same_relay(q.url.as_str(), url.as_str()))?
+                    .token
+            });
         Ok(Self {
             url: url.to_string(),
             token,
@@ -355,6 +361,20 @@ mod tests {
             any: true,
             plain: true,
         }
+    }
+
+    #[test]
+    fn custom_qrtx_gets_its_token() {
+        let r = RelayInfo::custom("relay.qrtx.lol", None).unwrap();
+        assert_eq!(r.token.as_deref(), Some(QRTX_RELAY_TOKEN));
+        let r = RelayInfo::custom("https://relay.qrtx.lol", None).unwrap();
+        assert_eq!(r.token.as_deref(), Some(QRTX_RELAY_TOKEN));
+        let r = RelayInfo::custom("relay.qrtx.lol?token=other", None).unwrap();
+        assert_eq!(r.token.as_deref(), Some("other"));
+        assert_eq!(
+            RelayInfo::custom("relay.example.com", None).unwrap().token,
+            None
+        );
     }
 
     #[test]
