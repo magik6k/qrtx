@@ -51,7 +51,7 @@
       <p class="note">scripts fetch the binary for your platform into <code>~/.cache/qrtx</code>, sha256-checked</p>
 
       <h2 id="relays">relays</h2>
-      <p class="note">no direct path, the tunnel goes through a relay (it only sees ciphertext): the qrtx relay, 1 GB per transfer and 10 GB per IP per day, or n0's. For bulk, use your own; both sides have to reach it:</p>
+      <p class="note">no direct path, the tunnel goes through a relay (it only sees ciphertext): the qrtx relay, 1 GB per transfer and 10 GB per IP per day; n0's public ones, which throttle after the first MB, only if it can't be reached. For bulk, use your own; both sides have to reach it:</p>
       <div class="cmd"><span class="who">tls</span><pre><code>qrtx send big.iso --relay relay.example.com</code></pre></div>
       <div class="cmd"><span class="who">token</span><pre><code>qrtx send big.iso --relay 'relay.example.com?token=T'</code></pre></div>
       <div class="cmd"><span class="who">lan</span><pre><code>qrtx send big.iso --relay 192.168.1.10</code></pre></div>

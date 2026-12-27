@@ -43,6 +43,8 @@ const TUNNEL_TIMEOUT: Duration = Duration::from_secs(60);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a relay picked for the tunnel gets to let us in.
 const SPOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the qrtx relay gets to let us in before we go with n0's.
+const QRTX_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pair this machine with another one by scanning QR codes with a phone.
 ///
@@ -285,7 +287,7 @@ impl Device {
         {
             return at_home;
         }
-        match bind_on(&via, self.relay_only).await {
+        match bind_on(&via, self.relay_only, SPOT_TIMEOUT).await {
             Ok(spot) => {
                 debug!(
                     "waiting for the tunnel on {} as [{}]",
@@ -731,13 +733,7 @@ async fn run(cli: Cli) -> Result<()> {
         .map(|r| RelayInfo::custom(r, None))
         .transpose()
         .context("invalid --relay")?;
-    let (map, relays) = our_relays()?;
-    let mut builder = Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(map));
-    if cli.relay_only {
-        builder = builder.clear_ip_transports();
-    }
-    let endpoint = builder.bind().await?;
-    watch_denials(&endpoint);
+    let (endpoint, relays) = bind_endpoint(cli.relay_only).await?;
     let (peer_tx, mut peer_rx) = mpsc::channel(1);
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel(4);
     let name = cli
@@ -832,42 +828,66 @@ async fn run(cli: Cli) -> Result<()> {
     res
 }
 
-/// n0's relays and the qrtx relay, for our endpoint's relay map and as we
-/// tell others about them.
-fn our_relays() -> Result<(RelayMap, Vec<RelayInfo>)> {
+/// Our endpoint, on the qrtx relay alone: n0's relays are shared by everyone
+/// and throttle relayed traffic after the first MB or so. With n0's (and the
+/// qrtx relay, should it come round) if it won't have us. Also the relays it
+/// knows, as we tell others about them.
+async fn bind_endpoint(relay_only: bool) -> Result<(Endpoint, Vec<RelayInfo>)> {
+    let mut with_qrtx = true;
+    if let Some(qrtx) = RelayInfo::qrtx() {
+        match bind_on(&qrtx, relay_only, QRTX_TIMEOUT).await {
+            Ok(endpoint) => return Ok((endpoint, vec![qrtx])),
+            Err(err) => {
+                // refused, it won't have us later either
+                with_qrtx = !err
+                    .downcast_ref::<relay::NotIn>()
+                    .is_some_and(|e| e.refused);
+                status(format_args!(
+                    "can't use the qrtx relay ({err:#}); going with n0's, which are slow for \
+                     big transfers (--relay picks your own)"
+                ));
+            }
+        }
+    }
+    let (map, relays) = our_relays(with_qrtx)?;
+    let mut builder = Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(map));
+    if relay_only {
+        builder = builder.clear_ip_transports();
+    }
+    let endpoint = builder.bind().await?;
+    watch_denials(&endpoint);
+    Ok((endpoint, relays))
+}
+
+/// n0's relays, and the qrtx relay `with_qrtx`.
+fn our_relays(with_qrtx: bool) -> Result<(RelayMap, Vec<RelayInfo>)> {
     let map = iroh::defaults::prod::default_relay_map();
     let mut relays: Vec<RelayInfo> = map
         .urls::<Vec<RelayUrl>>()
         .iter()
         .map(RelayInfo::new)
         .collect();
-    if let Some(qrtx) = RelayInfo::qrtx() {
+    if let Some(qrtx) = RelayInfo::qrtx().filter(|_| with_qrtx) {
         map.insert(qrtx.relay_url()?, Arc::new(qrtx.config()?));
         relays.push(qrtx);
     }
     Ok((map, relays))
 }
 
-/// An endpoint whose only relay is `via`, once that lets it in.
-async fn bind_on(via: &RelayInfo, relay_only: bool) -> Result<Endpoint> {
+/// An endpoint whose only relay is `via`, once that lets it in (within `wait`).
+async fn bind_on(via: &RelayInfo, relay_only: bool, wait: Duration) -> Result<Endpoint> {
     let mut builder =
         Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(RelayMap::from(via.config()?)));
     if relay_only {
         builder = builder.clear_ip_transports();
     }
     let endpoint = builder.bind().await?;
-    if timeout(SPOT_TIMEOUT, endpoint.online()).await.is_ok() {
-        watch_denials(&endpoint);
-        return Ok(endpoint);
+    if let Err(why) = relay::admitted(&endpoint, wait).await {
+        endpoint.close().await;
+        return Err(why.into());
     }
-    let status = endpoint.home_relay_status().get();
-    let why = status.iter().find_map(|s| {
-        s.auth_denied_reason()
-            .map(|r| format!("refused: {r}"))
-            .or_else(|| s.last_error().map(|e| format!("{e:#}")))
-    });
-    endpoint.close().await;
-    Err(anyhow!(why.unwrap_or_else(|| "it didn't answer".into())))
+    watch_denials(&endpoint);
+    Ok(endpoint)
 }
 
 /// Say so when a relay turns us away, e.g. once we've used up what it allows.

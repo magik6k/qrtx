@@ -1,13 +1,14 @@
 //! Which relay carries a tunnel.
 //!
-//! Every endpoint knows the n0 relays and the qrtx relay, plus any the user
-//! adds. Its home relay is whichever answered fastest from where it is,
-//! which isn't necessarily good for the other end. So each device reports
-//! what it measured ([`Relays`], in its welcome), and whoever introduces two
-//! devices picks one relay for both ([`choose`]): one the user asked for, or
-//! else the quickest for the two of them together, favouring the qrtx relay
-//! (n0's are shared by everyone using iroh). The accepting device then waits
-//! for the tunnel on that relay; the dialing one only needs its URL.
+//! Endpoints live on the qrtx relay: n0's public relays are shared by
+//! everyone using iroh and throttle relayed traffic after the first MB or so.
+//! Only an endpoint the qrtx relay won't have (unreachable, or out of
+//! allowance) goes with n0's, homed on whichever answers fastest. Each device
+//! reports what it measured ([`Relays`], in its welcome), and whoever
+//! introduces two devices picks one relay for both ([`choose`]): one the user
+//! asked for, else the qrtx relay if both reach it, else the quickest for the
+//! two together. The accepting device then waits for the tunnel on that
+//! relay; the dialing one only needs its URL.
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
@@ -34,9 +35,6 @@ pub const QRTX_RELAY_LIMITS: &str = "1 GB per transfer, 10 GB per IP per day";
 pub const QRTX_RELAY_SESSION_BYTES: u64 = 1_000_000_000;
 /// Port of the relays one gives as a bare IP address: the `iroh-relay --dev` default.
 pub const DEFAULT_PLAIN_PORT: u16 = 3340;
-/// How much worse (in summed round-trip ms) the qrtx relay may be than a
-/// shared n0 relay and still be picked.
-const SHARED_PENALTY_MS: u32 = 50;
 /// Staying on the accepting device's home relay saves it a new endpoint.
 const HOME_BONUS_MS: u32 = 10;
 
@@ -261,6 +259,76 @@ pub fn report(
     }
 }
 
+/// Why an endpoint's relay hasn't let it in.
+#[derive(Debug)]
+pub struct NotIn {
+    /// It answered, and said no (e.g. no allowance left).
+    pub refused: bool,
+    pub why: String,
+}
+
+impl std::fmt::Display for NotIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.refused {
+            write!(f, "refused: {}", self.why)
+        } else {
+            f.write_str(&self.why)
+        }
+    }
+}
+
+impl std::error::Error for NotIn {}
+
+/// Wait up to `wait` for `endpoint`'s relay to let it in; no longer than it
+/// takes to say no.
+pub async fn admitted(endpoint: &Endpoint, wait: std::time::Duration) -> Result<(), NotIn> {
+    use n0_future::StreamExt as _;
+    let mut statuses = endpoint.home_relay_status().stream();
+    let refused = async {
+        while let Some(list) = statuses.next().await {
+            if list.iter().any(|s| s.auth_denied_reason().is_some()) {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    };
+    let online = async {
+        n0_future::future::or(
+            async {
+                endpoint.online().await;
+                true
+            },
+            async {
+                refused.await;
+                false
+            },
+        )
+        .await
+    };
+    match n0_future::time::timeout(wait, online).await {
+        Ok(true) => Ok(()),
+        _ => Err(not_in(endpoint)),
+    }
+}
+
+/// Why `endpoint` isn't online, as its home relay tells.
+pub fn not_in(endpoint: &Endpoint) -> NotIn {
+    let status = endpoint.home_relay_status().get();
+    if let Some(reason) = status.iter().find_map(|s| s.auth_denied_reason()) {
+        return NotIn {
+            refused: true,
+            why: reason.to_owned(),
+        };
+    }
+    NotIn {
+        refused: false,
+        why: status
+            .iter()
+            .find_map(|s| s.last_error().map(|e| format!("{e:#}")))
+            .unwrap_or_else(|| "it didn't answer".into()),
+    }
+}
+
 /// What to dial `target` at: as we have it configured (`ours`, as we spell
 /// them), else with its token in the URL.
 pub fn dial_url(target: &RelayInfo, ours: &[RelayUrl]) -> Result<RelayUrl> {
@@ -302,7 +370,8 @@ pub fn choose(custom: Option<&RelayInfo>, acceptor: &Relays, dialer: &Relays) ->
     if !acceptor.any {
         return None;
     }
-    let mut best: Option<(u32, &RelayInfo)> = None;
+    // the qrtx relay whenever both reach it, however far: n0's throttle
+    let mut best: Option<((bool, u32), &RelayInfo)> = None;
     for a in &acceptor.known {
         let Some(a_ms) = a.ms else { continue };
         let Some(d_ms) = dialer
@@ -316,18 +385,27 @@ pub fn choose(custom: Option<&RelayInfo>, acceptor: &Relays, dialer: &Relays) ->
         if !usable(a) {
             continue;
         }
-        let mut score = a_ms + d_ms;
-        if !is_qrtx(&a.url) {
-            score += SHARED_PENALTY_MS;
-        }
+        let mut ms = a_ms + d_ms;
         if home.is_some_and(|h| same_relay(h, &a.url)) {
-            score = score.saturating_sub(HOME_BONUS_MS);
+            ms = ms.saturating_sub(HOME_BONUS_MS);
         }
+        let score = (!is_qrtx(&a.url), ms);
         if best.is_none_or(|(s, _)| score < s) {
             best = Some((score, a));
         }
     }
-    let (_, pick) = best?;
+    // nothing both measured, e.g. one couldn't get onto the qrtx relay and
+    // the other is on it alone: wait where the dialer is. Not if that's the
+    // qrtx relay, which the acceptor would have measured if it could use it.
+    let pick = match best {
+        Some((_, pick)) => pick,
+        None => dialer
+            .home
+            .as_deref()
+            .filter(|h| !is_qrtx(h))
+            .and_then(|h| dialer.known.iter().find(|d| same_relay(&d.url, h)))
+            .filter(|d| usable(d))?,
+    };
     if home.is_some_and(|h| same_relay(h, &pick.url)) {
         return None;
     }
@@ -437,25 +515,59 @@ mod tests {
     }
 
     #[test]
-    fn prefers_the_qrtx_relay_unless_much_slower() {
+    fn prefers_the_qrtx_relay_whenever_both_reach_it() {
         let a = device(
             N0_EU,
-            vec![r(N0_EU, 20), r(N0_US, 100), r(QRTX_RELAY_URL, 100)],
+            vec![r(N0_EU, 20), r(N0_US, 100), r(QRTX_RELAY_URL, 300)],
         );
         let b = device(
             N0_EU,
-            vec![r(N0_EU, 25), r(N0_US, 110), r(QRTX_RELAY_URL, 110)],
+            vec![r(N0_EU, 25), r(N0_US, 110), r(QRTX_RELAY_URL, 310)],
         );
-        // 45 + 50 vs 210: n0 in Europe it is, and that's a's home already
-        assert_eq!(choose(None, &a, &b), None);
-        let a = device(N0_EU, vec![r(N0_EU, 20), r(QRTX_RELAY_URL, 30)]);
-        let b = device(N0_EU, vec![r(N0_EU, 25), r(QRTX_RELAY_URL, 35)]);
-        // 65 vs 45 + 50 - 10
+        // far away, but n0's throttle
         assert_eq!(choose(None, &a, &b).unwrap().url, QRTX_RELAY_URL);
-        // a tie stays home
-        let a = device(N0_EU, vec![r(N0_EU, 20), r(QRTX_RELAY_URL, 40)]);
-        let b = device(N0_EU, vec![r(N0_EU, 25), r(QRTX_RELAY_URL, 45)]);
+        // already home: nothing to do
+        let a = device(QRTX_RELAY_URL, vec![r(QRTX_RELAY_URL, 30)]);
+        let b = device(QRTX_RELAY_URL, vec![r(QRTX_RELAY_URL, 35)]);
         assert_eq!(choose(None, &a, &b), None);
+        // b can't reach it: the quickest of the rest
+        let b = device(
+            N0_US,
+            vec![
+                r(N0_EU, 90),
+                r(N0_US, 10),
+                RelayInfo {
+                    ms: None,
+                    ..r(QRTX_RELAY_URL, 0)
+                },
+            ],
+        );
+        let a = device(
+            N0_EU,
+            vec![r(N0_EU, 10), r(N0_US, 90), r(QRTX_RELAY_URL, 30)],
+        );
+        assert_eq!(choose(None, &a, &b), None);
+        let a = device(
+            N0_EU,
+            vec![r(N0_EU, 10), r(N0_US, 40), r(QRTX_RELAY_URL, 30)],
+        );
+        assert_eq!(choose(None, &a, &b).unwrap().url, N0_US);
+    }
+
+    #[test]
+    fn meets_a_dialer_that_cant_use_the_qrtx_relay() {
+        // a is on the qrtx relay alone, b never got onto it
+        let a = device(QRTX_RELAY_URL, vec![r(QRTX_RELAY_URL, 30)]);
+        let b = device(N0_US, vec![r(N0_EU, 90), r(N0_US, 10)]);
+        assert_eq!(choose(None, &a, &b).unwrap().url, N0_US);
+        // the other way round, a stays put: b dials it where it is
+        assert_eq!(choose(None, &b, &a), None);
+        // a page can't move
+        let page = Relays {
+            any: false,
+            ..a.clone()
+        };
+        assert_eq!(choose(None, &page, &b), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 // whole path: terminal QR -> camera scan -> wasm iroh pairing -> tunnel.
 //
 // usage: node tests/e2e.mjs <path/to/qrtx> [site-dir]
-// needs: chromium (or $CHROME), network access to the n0 relays
+// needs: chromium (or $CHROME), network access to relay.qrtx.lol and the n0 relays
 import { spawn, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, statSync, readdirSync, chmodSync } from "node:fs";
@@ -184,14 +184,23 @@ export async function startChrome(video) {
   await send("Page.enable");
   const close = () => { ws.close(); proc.kill("SIGKILL"); };
   // iroh gives its relay probes 3s; some networks take longer to set up the
-  // first connection to a host (and an aborted probe starts over next time)
-  await evaluate(`Promise.all(${JSON.stringify(RELAY_PINGS)}.map((u) =>
-    fetch(u, { signal: AbortSignal.timeout(20000) }).catch(() => {})))`).catch(() => {});
+  // first connection to a host (and an aborted probe starts over next time),
+  // or fail the first few quickly
+  await evaluate(`Promise.all(${JSON.stringify(RELAY_PINGS)}.map(async (u) => {
+    const until = Date.now() + 20000;
+    while (Date.now() < until - 1000) {
+      // no CORS on /ping: an opaque answer is an answer
+      const signal = AbortSignal.timeout(until - Date.now());
+      if (await fetch(u, { mode: "no-cors", signal }).then(() => true, () => false)) return;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }))`).catch(() => {});
   return { send, evaluate, close };
 }
 
 const RELAY_PINGS = ["aps1-1", "euc1-1", "use1-1", "usw1-1"]
-  .map((r) => `https://${r}.relay.n0.iroh.link/ping`);
+  .map((r) => `https://${r}.relay.n0.iroh.link/ping`)
+  .concat("https://relay.qrtx.lol/ping");
 
 export async function waitForPairing(chrome) {
   const start = Date.now();

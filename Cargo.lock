@@ -2582,6 +2582,7 @@ dependencies = [
  "data-encoding",
  "iroh",
  "iroh-relay",
+ "n0-future",
  "serde",
  "serde_json",
  "url",

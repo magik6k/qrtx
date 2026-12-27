@@ -77,10 +77,11 @@ Notes:
 
 When the machines can't connect directly, the tunnel goes through an
 [iroh relay](https://docs.iroh.computer/concepts/relays) (it only ever sees
-encrypted data). qrtx knows n0's public relays and its own, `relay.qrtx.lol`,
-which carries up to **1 GB per transfer and 10 GB per IP per day**. Each machine
-measures how far it is from every relay; whoever pairs them picks the one that's
-quickest for both, favouring the qrtx relay as n0's are shared by everyone.
+encrypted data). qrtx uses its own, `relay.qrtx.lol`, which carries up to
+**1 GB per transfer and 10 GB per IP per day**. n0's public relays are shared by
+everyone using iroh and throttle relayed traffic after the first MB or so, so a
+machine or page only goes with them if it can't get onto the qrtx relay within a
+few seconds (or has used up its allowance there), and says so.
 
 For bigger transfers, run your own relay and point qrtx at it. It's then used
 for the tunnel whenever both sides can reach it:

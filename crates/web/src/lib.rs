@@ -131,7 +131,10 @@ fn public_relay(endpoint: &Endpoint) -> Option<RelayUrl> {
 
 /// The relays a page uses: n0's and the qrtx relay. Returns the map (spelled
 /// for the browser), how others spell them, and the browser spellings again.
-fn our_relays(keep_dots: bool) -> Result<(RelayMap, Vec<RelayInfo>, Vec<RelayUrl>)> {
+fn our_relays(
+    keep_dots: bool,
+    with_qrtx: bool,
+) -> Result<(RelayMap, Vec<RelayInfo>, Vec<RelayUrl>)> {
     let n0 = iroh::defaults::prod::default_relay_map().urls::<Vec<RelayUrl>>();
     let mut public: Vec<RelayInfo> = n0.iter().map(RelayInfo::new).collect();
     let mut local: Vec<RelayUrl> = n0
@@ -139,13 +142,34 @@ fn our_relays(keep_dots: bool) -> Result<(RelayMap, Vec<RelayInfo>, Vec<RelayUrl
         .map(|u| browser_relay(u, keep_dots))
         .collect();
     let map = RelayMap::from_iter(local.iter().cloned());
-    if let Some(qrtx) = RelayInfo::qrtx() {
+    if let Some(qrtx) = RelayInfo::qrtx().filter(|_| with_qrtx) {
         let url = qrtx.relay_url()?;
         map.insert(url.clone(), std::sync::Arc::new(qrtx.config()?));
         local.push(url);
         public.push(qrtx);
     }
     Ok((map, public, local))
+}
+
+/// How long the qrtx relay gets to let us in before we go with n0's.
+const QRTX_TIMEOUT: Duration = Duration::from_secs(6);
+
+async fn bind(map: RelayMap) -> Result<Endpoint> {
+    Ok(Endpoint::builder(presets::N0)
+        .relay_mode(RelayMode::Custom(map))
+        .bind()
+        .await?)
+}
+
+/// An endpoint on the qrtx relay alone, once that lets it in: n0's relays
+/// are shared by everyone and throttle relayed traffic after the first MB or so.
+async fn bind_qrtx(qrtx: &RelayInfo) -> Result<Endpoint> {
+    let endpoint = bind(RelayMap::from(qrtx.config()?)).await?;
+    if let Err(why) = relay::admitted(&endpoint, QRTX_TIMEOUT).await {
+        endpoint.close().await;
+        return Err(why.into());
+    }
+    Ok(endpoint)
 }
 
 /// What a page tells about its relays: it can only be reached on its home
@@ -258,24 +282,43 @@ pub struct Node {
 impl Node {
     /// `keep_dots` keeps relay hostnames as iroh has them (for diagnosis).
     pub async fn create(keep_dots: bool) -> Result<Node, JsValue> {
-        let (map, public, local) = our_relays(keep_dots).map_err(js_err)?;
-        info!(
-            "binding endpoint, relays: {}",
-            local
-                .iter()
-                .map(|r| r.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
         let started = Instant::now();
-        let endpoint = Endpoint::builder(presets::N0)
-            .relay_mode(RelayMode::Custom(map))
-            .bind()
-            .await
-            .map_err(|e| {
-                warn!("binding the endpoint failed: {e:#}");
-                js_err(e.into())
-            })?;
+        let (mut on_qrtx, mut with_qrtx) = (None, true);
+        if let Some(qrtx) = RelayInfo::qrtx() {
+            info!("binding endpoint on the qrtx relay");
+            match bind_qrtx(&qrtx).await {
+                Ok(endpoint) => on_qrtx = Some((endpoint, qrtx)),
+                Err(e) => {
+                    // refused, it won't have us later either
+                    with_qrtx = !e.downcast_ref::<relay::NotIn>().is_some_and(|e| e.refused);
+                    warn!(
+                        "can't use the qrtx relay ({e:#}); going with n0's, which are slow for big transfers"
+                    );
+                }
+            }
+        }
+        let (endpoint, public, local) = match on_qrtx {
+            Some((endpoint, qrtx)) => {
+                let url = qrtx.relay_url().map_err(js_err)?;
+                (endpoint, vec![qrtx], vec![url])
+            }
+            None => {
+                let (map, public, local) = our_relays(keep_dots, with_qrtx).map_err(js_err)?;
+                info!(
+                    "binding endpoint, relays: {}",
+                    local
+                        .iter()
+                        .map(|r| r.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                let endpoint = bind(map).await.map_err(|e| {
+                    warn!("binding the endpoint failed: {e:#}");
+                    js_err(e)
+                })?;
+                (endpoint, public, local)
+            }
+        };
         info!(
             "endpoint {} bound in {:?}",
             endpoint.id().fmt_short(),
