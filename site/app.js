@@ -34,6 +34,8 @@ if (new URL(import.meta.url).search !== VERSION) await refresh(location.href);
 
 const $ = (sel) => document.querySelector(sel);
 const els = {
+  home: $("#home"),
+  choices: [...document.querySelectorAll("#landing .choice")],
   tabs: [...document.querySelectorAll("#tabs button")],
   slotList: $("#slots"),
   slots: [...document.querySelectorAll(".slot")],
@@ -142,6 +144,8 @@ const SLOT_HINTS = [
 // All of them end up "done" or "failed".
 const FIRST_PHASE = { scan: "collect", send: "compose", recv: "hosting" };
 const state = {
+  // the three big buttons, in front of the "scan" tab; set before we load when there's no fragment
+  landing: document.documentElement.classList.contains("landing"),
   tab: "scan",
   phase: "collect",
   run: 0, // bumped on every start over, so that leftovers of earlier attempts are ignored
@@ -157,7 +161,10 @@ function emptySlot() {
   return { ticket: null, info: null, device: null, dev: null, status: "empty", label: "", error: "" };
 }
 
-let nodePromise;
+// our iroh endpoint, once the wasm is loaded; things asked for before then wait
+let booted = false, bootDone, nodeReady, nodeFailed;
+const booting = new Promise((resolve) => (bootDone = resolve));
+const nodePromise = new Promise((resolve, reject) => ([nodeReady, nodeFailed] = [resolve, reject]));
 
 // ---------- rendering ----------
 
@@ -193,6 +200,7 @@ function renderSlot(i) {
 function render() {
   const { tab, phase } = state;
   const collect = phase === "collect";
+  document.documentElement.classList.toggle("landing", state.landing);
   els.tabs.forEach((el) => {
     el.setAttribute("aria-selected", el.dataset.tab === tab);
     el.disabled = busy() && el.dataset.tab !== tab;
@@ -244,7 +252,12 @@ function bothFilled() {
 
 /** Returns true if the code was taken. */
 function addTicket(text) {
+  if (!booted) {
+    booting.then(() => addTicket(text)); // it takes the wasm to read one
+    return true;
+  }
   if (state.phase !== "collect") return false;
+  state.landing = false;
   let info;
   try {
     info = parseTicket(text);
@@ -701,6 +714,10 @@ function flashMessage(text, kind) {
 const scanner = { stream: null, detector: null, timer: 0, lastText: "" };
 
 async function startScanner() {
+  if (state.landing && state.tab === "scan") {
+    state.landing = false;
+    render();
+  }
   if (scanner.stream) return;
   if (!navigator.mediaDevices?.getUserMedia) {
     say("This browser can't use the camera here. Paste the link instead.", "warn");
@@ -745,7 +762,7 @@ async function scanLoop() {
   if (!scanner.stream) return;
   let text = null;
   const v = els.video;
-  if (v.readyState >= 2 && v.videoWidth) {
+  if (v.readyState >= 2 && v.videoWidth && booted) {
     try {
       text = scanner.detector ? await detectNative(v) : detectWasm(v);
     } catch (e) {
@@ -806,13 +823,52 @@ function restart() {
 }
 
 function setTab(tab) {
-  if (busy() || tab === state.tab) return;
-  stopScanner();
-  state.tab = tab;
-  history.replaceState(null, "", location.pathname + location.search + (tab === "scan" ? "" : `#${tab}`));
-  restart();
+  if (busy()) return;
+  state.landing = false;
+  if (tab !== state.tab) {
+    stopScanner();
+    state.tab = tab;
+    history.replaceState(null, "", `${location.pathname}${location.search}#${tab}`);
+    restart();
+  }
+  render();
   if (tab === "send" && matchMedia("(pointer: fine)").matches) els.text.focus();
 }
+
+/**
+ * Back to the three buttons, unless that would cut off a transfer. Going back
+ * in history doesn't drop scanned devices either: that's also what follows
+ * a code being scanned into an open page, in some browsers.
+ */
+function showLanding(dropScanned = false) {
+  if (busy() || state.landing) return;
+  if (!dropScanned && state.tab === "scan" && state.slots.some((s) => s.status === "busy" || s.status === "ok")) return;
+  stopScanner();
+  if (state.tab !== "scan" || state.phase !== "collect" || state.slots.some((s) => s.status !== "empty")) {
+    state.tab = "scan";
+    restart();
+  }
+  state.landing = true;
+  render();
+}
+
+els.choices.forEach((el) =>
+  el.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    if (busy()) return;
+    const tab = el.dataset.tab;
+    history.pushState(null, "", `${location.pathname}${location.search}#${tab}`);
+    setTab(tab);
+    // on the phone, introducing means scanning right away
+    if (tab === "scan" && isPhone) startScanner();
+  }),
+);
+els.home.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  if (state.landing || busy()) return;
+  history.pushState(null, "", location.pathname + location.search);
+  showLanding(true);
+});
 
 els.tabs.forEach((el) => el.addEventListener("click", () => setTab(el.dataset.tab)));
 els.scan.addEventListener("click", startScanner);
@@ -898,27 +954,17 @@ function openFragment(fragment) {
   setTab("scan");
   return addTicket(fragment);
 }
-// the page may already be open when a code is scanned; it also links to its own tabs
-window.addEventListener("hashchange", () => {
-  if (!nodePromise) return;
-  openFragment(takeFragment());
-  els.pairing.scrollIntoView({ block: "nearest" });
-});
-
-// diagrams: honour reduced motion by freezing them on their most telling frame
-const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
-function syncDiagrams() {
-  document.querySelectorAll("svg.dg-anim").forEach((svg, i) => {
-    if (reduceMotion.matches) {
-      svg.pauseAnimations();
-      svg.setCurrentTime(i === 0 ? 8 : 0.6);
-    } else {
-      svg.unpauseAnimations();
-    }
-  });
+// The page may already be open when a code is scanned, links to its own tabs,
+// and goes back to the landing with the back button. Both events can come for
+// one change; acting on it twice is harmless.
+function onNavigate() {
+  if (!booted) return;
+  const fragment = takeFragment();
+  if (!fragment) return showLanding();
+  openFragment(fragment);
 }
-reduceMotion.addEventListener?.("change", syncDiagrams);
-syncDiagrams();
+window.addEventListener("hashchange", onNavigate);
+window.addEventListener("popstate", onNavigate);
 
 // click a command to copy it
 document.querySelectorAll(".cmd").forEach((el) =>
@@ -932,14 +978,10 @@ document.querySelectorAll(".cmd").forEach((el) =>
   }),
 );
 
-// show commands for wherever this copy of the site is hosted
-if (location.protocol.startsWith("http")) {
-  document.querySelectorAll(".origin").forEach((el) => (el.textContent = location.origin));
-}
-
 async function boot() {
   const href = location.href;
   const fragment = takeFragment();
+  state.landing = !fragment;
   render();
   const keepDots = new URLSearchParams(location.search).has("relaydots");
   dlog(`page ${location.origin}${location.pathname}${keepDots ? " (relaydots)" : ""}`);
@@ -953,6 +995,9 @@ async function boot() {
   } catch (e) {
     dlog(`wasm init failed: ${errText(e)}`);
     await refresh(href);
+    nodeFailed(e);
+    state.landing = false;
+    render();
     say(`This browser can't run qrtx (${esc(errText(e))}).`, "err");
     els.scan.disabled = true;
     els.tabs.forEach((el) => (el.disabled = true));
@@ -967,10 +1012,14 @@ async function boot() {
   } catch (e) {
     dlog(`no rust logs: ${errText(e)}`);
   }
-  nodePromise = Node.create(keepDots);
+  booted = true;
+  bootDone();
+  Node.create(keepDots).then(nodeReady, nodeFailed);
   nodePromise.then((node) => dlog(`our endpoint ${node.id()}`));
   nodePromise.catch((e) => {
     dlog(`networking failed to start: ${errText(e)}`);
+    state.landing = false;
+    render();
     say(`Couldn't start networking: ${esc(errText(e))}`, "err");
     els.diag.open = true;
   });

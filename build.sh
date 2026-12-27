@@ -113,9 +113,9 @@ scripts() {
 }
 
 stamp() {
-    local files=(site/index.html site/app.js) v
+    local files=(site/index.html site/app.js site/how/index.html site/cli/index.html) v
     # the same content always gets the same version, whatever it was stamped with before
-    v=$(cat "${files[@]}" site/style.css site/zip.js site/pkg/* | LC_ALL=C perl -pe 's/\?v=\w+/?v=dev/g' | sha256 | cut -c1-12)
+    v=$(cat "${files[@]}" site/style.css site/zip.js site/docs.js site/pkg/* | LC_ALL=C perl -pe 's/\?v=\w+/?v=dev/g' | sha256 | cut -c1-12)
     say "stamping the page as $v"
     LC_ALL=C perl -pi -e "s/\\?v=\\w+/?v=$v/g" "${files[@]}"
 }

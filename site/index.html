@@ -1,33 +1,48 @@
-<!--[2K[8m `curl https://qrtx.lol` prints usage; see the end of this file -->
+<!--
+[2K[8m `curl https://qrtx.lol` prints usage; see the end of this file -->
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#ffffff">
   <meta name="referrer" content="no-referrer">
   <title>qrtx</title>
-  <meta name="description" content="Connect two computers by scanning a QR code on each with your phone. Peer-to-peer, end-to-end encrypted, built on iroh.">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23111'/%3E%3Cpath d='M3 3h4v4H3zM9 9h4v4H9zM9 3h4v1H9zM3 9h1v4H3z' fill='%23fff'/%3E%3C/svg%3E">
+  <meta name="description" content="Transfer data end-to-end encrypted without typing long strings: your phone scans QR codes and introduces the two sides. Peer-to-peer over iroh.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3ClinearGradient id='g' x2='1' y2='1'%3E%3Cstop stop-color='%230d0887'/%3E%3Cstop offset='.6' stop-color='%23b12a90'/%3E%3Cstop offset='1' stop-color='%23fca636'/%3E%3C/linearGradient%3E%3Crect width='16' height='16' fill='url(%23g)'/%3E%3Cpath d='M3 3h4v4H3zM9 9h4v4H9zM9 3h4v1H9zM3 9h1v4H3z' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="modulepreload" href="pkg/qrtx_web.js?v=dev">
   <link rel="preload" href="pkg/qrtx_web_bg.wasm?v=dev" as="fetch" type="application/wasm" crossorigin>
   <link rel="stylesheet" href="style.css?v=dev">
+  <!-- nothing in the fragment: the landing, before the script has loaded -->
+  <script>
+    if (!location.hash) document.documentElement.classList.add("landing");
+    if (/iPhone|Android.*Mobile/.test(navigator.userAgent)) document.documentElement.classList.add("phone");
+  </script>
 </head>
 <body>
+  <header class="site">
+    <a class="brand" id="home" href="./"><span class="mark" aria-hidden="true"></span>qrtx</a>
+    <nav>
+      <a href="how/">how it works</a>
+      <a href="cli/">cli</a>
+      <a class="gh" href="https://github.com/magik6k/qrtx" aria-label="qrtx on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
+    </nav>
+  </header>
   <main>
-    <header>
-      <div class="top">
-        <h1><span class="mark" aria-hidden="true"></span>qrtx</h1>
-        <a class="gh" href="https://github.com/magik6k/qrtx"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
+    <section id="landing" aria-labelledby="hero">
+      <h1 id="hero" class="hero">Transfer data <em>e2e encrypted</em> without typing long strings</h1>
+      <div class="choices">
+        <a class="choice" href="#send" data-tab="send"><span class="glyph" aria-hidden="true">↑</span>send from here</a>
+        <a class="choice main" href="#scan" data-tab="scan"><span class="glyph" aria-hidden="true">⇄</span>introduce two devices<span class="desk">you use your phone to scan the send and receive QR codes; your phone introduces the two sides to each other</span></a>
+        <a class="choice" href="#recv" data-tab="recv"><span class="glyph" aria-hidden="true">↓</span>receive to here</a>
       </div>
-      <p class="tagline">Scan two QR codes with your phone, get a direct encrypted pipe between two computers. P2P over <a href="https://iroh.computer">iroh</a>.</p>
-    </header>
+      <p class="landing-foot">p2p over <a href="https://iroh.computer">iroh</a> · <a href="how/">how it works</a> · <a href="cli/">cli</a></p>
+    </section>
 
     <section id="pairing" aria-label="Pairing" data-tab="scan">
       <div id="tabs" role="tablist" aria-label="What this page does">
-        <button type="button" role="tab" data-tab="scan" aria-selected="true">scan</button>
+        <button type="button" role="tab" data-tab="scan" aria-selected="true">introduce</button>
         <button type="button" role="tab" data-tab="send" aria-selected="false">send</button>
         <button type="button" role="tab" data-tab="recv" aria-selected="false">receive</button>
       </div>
@@ -120,106 +135,8 @@
         <pre id="diag-log"></pre>
       </details>
     </section>
-
-    <section id="how" aria-labelledby="how-h">
-      <h2 id="how-h">how it works</h2>
-      <div class="diagrams">
-        <figure class="dg">
-          <svg class="dg-anim" viewBox="0 0 360 248" role="img" aria-labelledby="dg1-t">
-  <title id="dg1-t">The phone scans each computer, talks to each through an iroh relay over an end-to-end encrypted connection, introduces them, and they connect directly.</title>
-  <defs>
-    <symbol id="dg-qr" viewBox="0 0 24 24" width="24" height="24"><rect width="24" height="24" fill="#fff"/><path fill="#000" d="M2 2h7v7H2zM15 2h7v7h-7zM2 15h7v7H2zM11 11h3v3h-3zM15 15h3v3h-3zM19 19h3v3h-3zM11 17h2v5h-2zM17 11h5v2h-5zM11 2h2v4h-2z"/><path fill="#fff" d="M3 3h5v5H3zM16 3h5v5h-5zM3 16h5v5H3z"/><path fill="#000" d="M4 4h3v3H4zM17 4h3v3h-3zM4 17h3v3H4z"/></symbol>
-    <path id="dg1-pa" d="M172 158 L170 46 L130 40 L62 92"/>
-    <path id="dg1-pb" d="M188 158 L190 46 L230 40 L298 92"/>
-  </defs>
-  <path class="link" d="M172 158 L170 46 L130 40 L62 92"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0;0.12;0.8;0.9;1" values="0.15;0.6;0.6;0.15;0.15"/></path>
-  <path class="link" d="M188 158 L190 46 L230 40 L298 92"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0;0.44;0.8;0.9;1" values="0.15;0.15;0.6;0.15;0.15"/></path>
-  <g opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.7722;0.8;0.9778;1.0;1.0" values="0;0;1;1;0;0"/><line class="direct" x1="100" y1="118" x2="260" y2="118"/><g transform="translate(180 118)"><circle r="11" class="lockbg"/><path class="ok-stroke" fill="none" stroke-width="2" d="M-4 -2 V-5 A4 4 0 0 1 4 -5 V-2"/><rect class="ok" x="-6" y="-2" width="12" height="9" rx="2"/></g></g>
-  <rect class="untrusted" x="125" y="8" width="110" height="38" rx="2"/>
-  <text x="180" y="24" text-anchor="middle" class="b">iroh relay</text>
-  <text x="180" y="38" text-anchor="middle" class="muted small">only sees ciphertext</text>
-  <g transform="translate(20 92)"><rect class="dev" width="80" height="52" rx="2"/><rect class="scr" x="5" y="5" width="70" height="42" rx="2"/><path class="dev" d="M-8 58 H88 L82 52 H-2 Z"/><use href="#dg-qr" x="28" y="14"/><text x="40" y="78" text-anchor="middle">laptop A</text></g>
-  <g transform="translate(260 92)"><rect class="dev" width="80" height="52" rx="2"/><rect class="scr" x="5" y="5" width="70" height="42" rx="2"/><path class="dev" d="M-8 58 H88 L82 52 H-2 Z"/><use href="#dg-qr" x="28" y="14"/><text x="40" y="78" text-anchor="middle">laptop B</text></g>
-  <rect class="dev" x="163" y="156" width="34" height="62" rx="2"/><rect class="scr" x="166" y="162" width="28" height="48" rx="1"/>
-  <text x="204" y="200" class="muted small">your phone</text>
-  <polygon class="beam" points="180,158 48,106 76,130" opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.0167;0.0333;0.1111;0.1278;1.0" values="0;0;1;1;0;0"/></polygon>
-  <polygon class="beam" points="180,158 288,106 312,130" opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.3389;0.3556;0.4333;0.45;1.0" values="0;0;1;1;0;0"/></polygon>
-  <circle r="5" class="pkt" opacity="0"><animateMotion dur="9s" repeatCount="indefinite" calcMode="linear" keyTimes="0.0;0.1222;0.2222;1.0" keyPoints="0;0;1;1"><mpath href="#dg1-pa"/></animateMotion><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.1111;0.1222;0.2222;0.2333;1.0" values="0;0;1;1;0;0"/></circle>
-  <circle r="5" class="pkt" opacity="0"><animateMotion dur="9s" repeatCount="indefinite" calcMode="linear" keyTimes="0.0;0.2333;0.3333;1.0" keyPoints="1;1;0;0"><mpath href="#dg1-pa"/></animateMotion><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.2222;0.2333;0.3333;0.3444;1.0" values="0;0;1;1;0;0"/></circle>
-  <circle r="5" class="pkt" opacity="0"><animateMotion dur="9s" repeatCount="indefinite" calcMode="linear" keyTimes="0.0;0.4444;0.5444;1.0" keyPoints="0;0;1;1"><mpath href="#dg1-pb"/></animateMotion><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.4333;0.4444;0.5444;0.5556;1.0" values="0;0;1;1;0;0"/></circle>
-  <circle r="5" class="pkt" opacity="0"><animateMotion dur="9s" repeatCount="indefinite" calcMode="linear" keyTimes="0.0;0.5556;0.6556;1.0" keyPoints="1;1;0;0"><mpath href="#dg1-pb"/></animateMotion><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.5444;0.5556;0.6556;0.6667;1.0" values="0;0;1;1;0;0"/></circle>
-  <circle r="5" class="pkt intro" opacity="0"><animateMotion dur="9s" repeatCount="indefinite" calcMode="linear" keyTimes="0.0;0.6778;0.7889;1.0" keyPoints="0;0;1;1"><mpath href="#dg1-pa"/></animateMotion><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.6667;0.6778;0.7889;0.8;1.0" values="0;0;1;1;0;0"/></circle>
-  <circle r="5" class="pkt intro" opacity="0"><animateMotion dur="9s" repeatCount="indefinite" calcMode="linear" keyTimes="0.0;0.6778;0.7889;1.0" keyPoints="0;0;1;1"><mpath href="#dg1-pb"/></animateMotion><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.6667;0.6778;0.7889;0.8;1.0" values="0;0;1;1;0;0"/></circle>
-  <g class="steps">
-    <text x="180" y="242" text-anchor="middle" opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.0;0.0222;0.3333;0.3611;1.0" values="0;0;1;1;0;0"/>1 · scan laptop A; phone and A talk via the relay</text>
-    <text x="180" y="242" text-anchor="middle" opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.3278;0.3556;0.6556;0.6833;1.0" values="0;0;1;1;0;0"/>2 · scan laptop B; same, encrypted to its key</text>
-    <text x="180" y="242" text-anchor="middle" opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.65;0.6778;0.7889;0.8167;1.0" values="0;0;1;1;0;0"/>3 · the phone introduces them</text>
-    <text x="180" y="242" text-anchor="middle" opacity="0"><animate attributeName="opacity" dur="9s" repeatCount="indefinite" keyTimes="0.0;0.7833;0.8111;0.9778;1.0;1.0" values="0;0;1;1;0;0"/>4 · they connect directly; the phone is done</text>
-  </g>
-</svg>
-          <figcaption><b>pair</b> · phone ↔ each computer via an iroh relay, end-to-end encrypted to the key in its QR code</figcaption>
-        </figure>
-        <figure class="dg">
-          <svg class="dg-anim" viewBox="0 0 360 230" role="img" aria-labelledby="dg2-t">
-  <title id="dg2-t">Data goes directly between the two computers through an end-to-end encrypted, hole-punched connection. The relay is only a fallback; the phone and the website are not involved.</title>
-  <path class="fallback" d="M62 92 L130 36 M230 36 L298 92"/>
-  <rect class="untrusted faded" x="125" y="8" width="110" height="38" rx="2"/>
-  <text x="180" y="24" text-anchor="middle" class="b faded">iroh relay</text>
-  <text x="180" y="38" text-anchor="middle" class="muted small">fallback only</text>
-  <text x="180" y="82" text-anchor="middle" class="okt b">direct · end-to-end encrypted</text>
-  <text x="180" y="96" text-anchor="middle" class="muted small">NAT hole-punched</text>
-  <rect class="pipe" x="100" y="108" width="160" height="20" rx="2"/>
-  <rect class="data" x="-6" y="-4" width="12" height="8" rx="2"><animateMotion dur="2.4s" begin="0.00s" repeatCount="indefinite" path="M108 118 H252"/></rect><rect class="data" x="-6" y="-4" width="12" height="8" rx="2"><animateMotion dur="2.4s" begin="-0.60s" repeatCount="indefinite" path="M108 118 H252"/></rect><rect class="data" x="-6" y="-4" width="12" height="8" rx="2"><animateMotion dur="2.4s" begin="-1.20s" repeatCount="indefinite" path="M108 118 H252"/></rect><rect class="data" x="-6" y="-4" width="12" height="8" rx="2"><animateMotion dur="2.4s" begin="-1.80s" repeatCount="indefinite" path="M108 118 H252"/></rect>
-  <g transform="translate(180 118)"><circle r="11" class="lockbg"/><path class="ok-stroke" fill="none" stroke-width="2" d="M-4 -2 V-5 A4 4 0 0 1 4 -5 V-2"/><rect class="ok" x="-6" y="-2" width="12" height="9" rx="2"/></g>
-  <g transform="translate(20 92)"><rect class="dev" width="80" height="52" rx="2"/><rect class="scr" x="5" y="5" width="70" height="42" rx="2"/><path class="dev" d="M-8 58 H88 L82 52 H-2 Z"/><use href="#dg-qr" x="28" y="14"/><text x="40" y="78" text-anchor="middle">laptop A</text></g>
-  <g transform="translate(260 92)"><rect class="dev" width="80" height="52" rx="2"/><rect class="scr" x="5" y="5" width="70" height="42" rx="2"/><path class="dev" d="M-8 58 H88 L82 52 H-2 Z"/><use href="#dg-qr" x="28" y="14"/><text x="40" y="78" text-anchor="middle">laptop B</text></g>
-  <g class="faded">
-    <rect class="dev" x="128" y="172" width="22" height="40" rx="2"/>
-    <rect class="untrusted" x="166" y="178" width="66" height="28" rx="2"/>
-    <text x="199" y="196" text-anchor="middle" class="small">qrtx.lol</text>
-  </g>
-  <text x="180" y="226" text-anchor="middle" class="muted small">phone and website: not in the data path</text>
-</svg>
-          <figcaption><b>data</b> · computer ↔ computer, direct and end-to-end encrypted; the phone and this site are out of the loop</figcaption>
-        </figure>
-      </div>
-      <ul class="how">
-        <li>QR code = endpoint key + relay + one-time secret, in the URL <code>#fragment</code> (never sent to the server)</li>
-        <li>phone runs iroh (wasm), dials each computer, proves it saw the code with the secret</li>
-        <li>computers connect directly, NAT hole-punched, relay as fallback; each accepts only the introduced key</li>
-        <li>or a browser is one of the ends: <a href="#send">send</a> / <a href="#recv">receive</a> text and files right here (relayed, still end-to-end encrypted)</li>
-        <li>this site is static files</li>
-      </ul>
-    </section>
-
-    <section id="setup" aria-labelledby="setup-h">
-      <h2 id="setup-h">usage</h2>
-      <p class="note">Run on both machines, scan both codes. Linux / macOS, x86-64 / arm64. Can copy-paste instead? Each one also prints a <code>--connect</code> command for the other machine.</p>
-
-      <h3>send files or text (no install)</h3>
-      <div class="cmd"><span class="who">sender</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/send | sh -s -- *.jpg notes.txt photos/</code></pre></div>
-      <div class="cmd"><span class="who">receiver</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/recv | sh</code></pre></div>
-      <p class="note">directories ask first (<code>-y</code> skips). <code>recv DIR/</code> picks the destination, <code>recv NAME</code> renames a single file.</p>
-      <p class="note">text: <code>send -t 'some text'</code>, or <code>-t -</code> for stdin; <code>recv</code> prints it.</p>
-      <p class="note">either side can be a browser: <a href="#send">send</a> or <a href="#recv">receive</a> here, or scan just one code and use the phone.</p>
-
-      <h3>ssh, no open ports</h3>
-      <div class="cmd"><span class="who">server</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/sshd | sh</code></pre></div>
-      <div class="cmd"><span class="who">laptop</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/ssh | sh -s -- me@myserver</code></pre></div>
-      <p class="note">one session, then the server side exits. Your own <code>ssh</code> does auth and host-key checks; <code>myserver</code> is just the known_hosts name.</p>
-
-      <h3>forward a tcp port</h3>
-      <div class="cmd"><span class="who">server</span><pre><code>qrtx listen-tcp --host localhost:5432</code></pre></div>
-      <div class="cmd"><span class="who">laptop</span><pre><code>qrtx connect-tcp --addr 127.0.0.1:5432</code></pre></div>
-
-      <h3>install</h3>
-      <div class="cmd"><span class="who">install</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/install | sh</code></pre></div>
-      <div class="cmd"><span class="who">run once</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/run | sh -s -- listen-tcp --host localhost:22</code></pre></div>
-      <p class="note">scripts fetch the binary for your platform into <code>~/.cache/qrtx</code>, sha256-checked</p>
-
-      <p class="foot"><a href="https://github.com/magik6k/qrtx">github.com/magik6k/qrtx</a> · MIT / Apache-2.0 · inspired by <a href="https://github.com/n0-computer/dumbpipe">dumbpipe</a></p>
-    </section>
   </main>
+  <footer class="foot"><a href="https://github.com/magik6k/qrtx">github.com/magik6k/qrtx</a> · MIT / Apache-2.0 · inspired by <a href="https://github.com/n0-computer/dumbpipe">dumbpipe</a></footer>
   <canvas id="frame" hidden></canvas>
   <script type="module" src="app.js?v=dev"></script>
   <!--[0m[H[2J
@@ -245,4 +162,5 @@
  [2mMore: qrtx --help · https://github.com/magik6k/qrtx[0m
 
 -->
-  <div hidden>[2K[1A[2K[0m
+  <div hidden>
+[2K[1A[2K[0m

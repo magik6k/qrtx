@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>command line · qrtx</title>
+  <meta name="description" content="qrtx on the command line: send files and text, ssh in, forward TCP ports, with QR codes instead of long strings.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3ClinearGradient id='g' x2='1' y2='1'%3E%3Cstop stop-color='%230d0887'/%3E%3Cstop offset='.6' stop-color='%23b12a90'/%3E%3Cstop offset='1' stop-color='%23fca636'/%3E%3C/linearGradient%3E%3Crect width='16' height='16' fill='url(%23g)'/%3E%3Cpath d='M3 3h4v4H3zM9 9h4v4H9zM9 3h4v1H9zM3 9h1v4H3z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../style.css?v=dev">
+</head>
+<body>
+  <header class="site">
+    <a class="brand" href="../"><span class="mark" aria-hidden="true"></span>qrtx</a>
+    <nav>
+      <a href="../how/">how it works</a>
+      <a href="../cli/" aria-current="page">cli</a>
+      <a class="gh" href="https://github.com/magik6k/qrtx" aria-label="qrtx on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
+    </nav>
+  </header>
+  <main>
+    <section class="doc">
+      <h1>command line</h1>
+      <p class="note">Run on both machines, scan both codes. Linux / macOS, x86-64 / arm64. Can copy-paste instead? Each one also prints a <code>--connect</code> command for the other machine.</p>
+
+      <h2>send files or text (no install)</h2>
+      <div class="cmd"><span class="who">sender</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/send | sh -s -- *.jpg notes.txt photos/</code></pre></div>
+      <div class="cmd"><span class="who">receiver</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/recv | sh</code></pre></div>
+      <p class="note">directories ask first (<code>-y</code> skips). <code>recv DIR/</code> picks the destination, <code>recv NAME</code> renames a single file.</p>
+      <p class="note">text: <code>send -t 'some text'</code>, or <code>-t -</code> for stdin; <code>recv</code> prints it.</p>
+      <p class="note">either side can be a browser: <a href="../#send">send</a> or <a href="../#recv">receive</a> here, or scan just one code and use the phone.</p>
+
+      <h2>pipe anything</h2>
+      <div class="cmd"><span class="who">sender</span><pre><code>tar c dir | qrtx</code></pre></div>
+      <div class="cmd"><span class="who">receiver</span><pre><code>qrtx | tar x</code></pre></div>
+
+      <h2>ssh, no open ports</h2>
+      <div class="cmd"><span class="who">server</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/sshd | sh</code></pre></div>
+      <div class="cmd"><span class="who">laptop</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/ssh | sh -s -- me@myserver</code></pre></div>
+      <p class="note">one session, then the server side exits. Your own <code>ssh</code> does auth and host-key checks; <code>myserver</code> is just the known_hosts name.</p>
+
+      <h2>forward a tcp port</h2>
+      <div class="cmd"><span class="who">server</span><pre><code>qrtx listen-tcp --host localhost:5432</code></pre></div>
+      <div class="cmd"><span class="who">laptop</span><pre><code>qrtx connect-tcp --addr 127.0.0.1:5432</code></pre></div>
+
+      <h2>install</h2>
+      <div class="cmd"><span class="who">install</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/install | sh</code></pre></div>
+      <div class="cmd"><span class="who">run once</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/run | sh -s -- listen-tcp --host localhost:22</code></pre></div>
+      <p class="note">scripts fetch the binary for your platform into <code>~/.cache/qrtx</code>, sha256-checked</p>
+
+      <h2 id="relays">relays</h2>
+      <p class="note">no direct path, the tunnel goes through a relay (it only sees ciphertext): the qrtx relay, 1 GB per transfer and 10 GB per IP per day, or n0's. For bulk, use your own; both sides have to reach it:</p>
+      <div class="cmd"><span class="who">tls</span><pre><code>qrtx send big.iso --relay relay.example.com</code></pre></div>
+      <div class="cmd"><span class="who">token</span><pre><code>qrtx send big.iso --relay 'relay.example.com?token=T'</code></pre></div>
+      <div class="cmd"><span class="who">lan</span><pre><code>qrtx send big.iso --relay 192.168.1.10</code></pre></div>
+      <p class="note"><code>QRTX_RELAY</code> does the same; a bare IP means plain HTTP, port 3340 unless given. Any <a href="https://crates.io/crates/iroh-relay">iroh-relay</a> works, or <a href="https://github.com/magik6k/qrtx#relays">qrtx-relay</a>:</p>
+      <div class="cmd"><span class="who">relay</span><pre><code>curl -fsSL <span class="origin">https://qrtx.lol</span>/dl/qrtx-relay-linux-amd64.gz | gunzip &gt; qrtx-relay &amp;&amp; chmod +x qrtx-relay
+./qrtx-relay --tls none --http 0.0.0.0:3340 --token T</code></pre></div>
+      <p class="note"><code>qrtx --help</code> lists everything.</p>
+    </section>
+  </main>
+  <footer class="foot"><a href="https://github.com/magik6k/qrtx">github.com/magik6k/qrtx</a> · MIT / Apache-2.0 · inspired by <a href="https://github.com/n0-computer/dumbpipe">dumbpipe</a></footer>
+  <script src="../docs.js?v=dev" defer></script>
+</body>
+</html>
