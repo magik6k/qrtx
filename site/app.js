@@ -65,6 +65,7 @@ const els = {
   text: $("#text"),
   picked: $("#picked"),
   addFiles: $("#add-files"),
+  composeScan: $("#compose-scan"),
   files: $("#files"),
   composeGo: $("#compose-go"),
   progress: $("#progress"),
@@ -139,8 +140,9 @@ const SLOT_HINTS = [
 
 // tab "scan": introduce two devices, or be the second one ourselves.
 //   "collect" (scanning/connecting) -> "pairing" (introducing two devices) or "transfer" (with us)
-// tabs "send", "recv": show our own code.
-//   "compose" (send only) -> "hosting" (code shown) -> "transfer"
+// tabs "send", "recv": show our own code, or scan the other side's and go
+// straight there (a phone sending photos to a computer, say).
+//   "compose" (send only) -> "hosting" (code shown) or "target" (scanning theirs) -> "transfer"
 // All of them end up "done" or "failed".
 const FIRST_PHASE = { scan: "collect", send: "compose", recv: "hosting" };
 const state = {
@@ -152,10 +154,15 @@ const state = {
   slots: [emptySlot(), emptySlot()],
   hosting: null,
   code: null,
+  direct: false, // send/recv tab, with a device we scanned rather than one that scanned us
   picked: [], // [{path, file}]
   received: [], // [{path, file, crc, text?}]
 };
 const busy = () => state.phase === "pairing" || state.phase === "transfer";
+
+/** The role a device we scan on the send or recv tab must have. */
+const WANTED = { send: "recv", recv: "send" };
+const OTHER_SIDE = { send: "receiving", recv: "sending" };
 
 function emptySlot() {
   return { ticket: null, info: null, device: null, dev: null, status: "empty", label: "", error: "" };
@@ -185,8 +192,9 @@ function renderSlot(i) {
   pill.textContent = s.label;
   el.querySelector(".num").textContent = s.status === "done" || s.status === "ok" ? "✓" : s.status === "error" ? "!" : String(i + 1);
   if (s.status === "empty") {
-    title.textContent = SLOT_HINTS[i][0];
-    sub.innerHTML = SLOT_HINTS[i][1];
+    const [t, hint] = slotHint(i);
+    title.textContent = t;
+    sub.innerHTML = hint;
     return;
   }
   const id = s.dev?.short ?? s.info?.short ?? "";
@@ -197,19 +205,39 @@ function renderSlot(i) {
     : `${esc(role)} <span class="id">[${esc(id)}]</span>`;
 }
 
+function slotHint(i) {
+  if (!state.direct) return SLOT_HINTS[i];
+  if (i === 1) return [HERE[0].toUpperCase() + HERE.slice(1), state.tab === "send" ? `sends ${esc(whatWeSend())}` : "receives"];
+  const role = WANTED[state.tab];
+  return [`The ${OTHER_SIDE[state.tab]} side`, `scan the QR code of <code>qrtx ${role}</code>, or of a browser on ${role === "recv" ? "receive" : "send"}`];
+}
+
+function whatWeSend() {
+  const n = state.picked.length;
+  return [els.text.value.trim() && "text", n && `${n} file${n > 1 ? "s" : ""}`].filter(Boolean).join(" and ");
+}
+
 function render() {
   const { tab, phase } = state;
   const collect = phase === "collect";
+  const target = phase === "target";
+  // on the recv tab, scanning the sender is the other way; on a phone, the likelier one
+  const scanOther = tab === "recv" && phase === "hosting";
   document.documentElement.classList.toggle("landing", state.landing);
   els.tabs.forEach((el) => {
     el.setAttribute("aria-selected", el.dataset.tab === tab);
     el.disabled = busy() && el.dataset.tab !== tab;
   });
-  els.slotList.hidden = tab !== "scan";
+  els.slotList.hidden = tab !== "scan" && !state.direct;
   state.slots.forEach((_, i) => renderSlot(i));
-  els.scan.hidden = !collect || !!scanner.stream || bothFilled();
-  els.pasteBox.hidden = !collect;
-  els.relayBox.hidden = !collect || tab !== "scan";
+  const rescan = target && (state.slots[0].status === "empty" || state.slots[0].status === "error");
+  els.scan.hidden = !!scanner.stream || !((collect && !bothFilled()) || rescan || scanOther);
+  [els.scan.className, els.scan.textContent] =
+    !scanOther ? ["primary", "Scan QR code"]
+    : isPhone ? ["primary", "Scan sender's code"]
+    : ["alt", "…or scan the sender's code"];
+  els.pasteBox.hidden = !collect && !target;
+  els.relayBox.hidden = !(collect && tab === "scan") && !target;
   els.pairing.dataset.tab = tab;
   els.host.hidden = els.hostAlt.hidden = !(phase === "hosting" && state.code);
 
@@ -217,7 +245,7 @@ function render() {
     phase === "compose" || (phase === "hosting" && tab === "recv") || (collect && !state.slots.some((s) => s.status === "error"));
   els.restart.textContent =
     phase === "done" ? { scan: "Connect two more", send: "Send more", recv: "Receive more" }[tab]
-    : phase === "hosting" ? "Back"
+    : phase === "hosting" || target ? "Back"
     : busy() ? "Cancel"
     : "Start over";
 
@@ -227,9 +255,16 @@ function render() {
   els.directRecv.textContent = `…or receive on ${HERE}`;
   const sendTo = solo?.dev.role === "recv" ? solo.dev.name : null;
   els.composer.hidden = phase !== "compose" && !sendTo;
-  els.composeGo.textContent = sendTo ? `Send to ${sendTo}` : "Show QR code";
-  els.composeGo.className = sendTo ? "ghost" : "primary"; // scanning the second device stays the main thing
-  els.composeGo.disabled = composed().length === 0;
+  const nothing = composed().length === 0;
+  // a phone's own code is of little use: only another phone could scan it
+  els.composeScan.hidden = tab !== "send";
+  [els.composeScan.className, els.composeScan.textContent] = isPhone ? ["primary", "Scan receiver's code"] : ["alt", "…or scan the receiver's code"];
+  els.composeScan.disabled = nothing;
+  [els.composeGo.className, els.composeGo.textContent] =
+    sendTo ? ["ghost", `Send to ${sendTo}`] // scanning the second device stays the main thing
+    : isPhone ? ["alt", "…or show a QR code"]
+    : ["primary", "Show QR code"];
+  els.composeGo.disabled = nothing;
 }
 
 /** The verified device when it's the only one scanned so far. */
@@ -256,7 +291,8 @@ function addTicket(text) {
     booting.then(() => addTicket(text)); // it takes the wasm to read one
     return true;
   }
-  if (state.phase !== "collect") return false;
+  const target = state.phase === "target";
+  if (state.phase !== "collect" && !target) return false;
   state.landing = false;
   let info;
   try {
@@ -264,6 +300,20 @@ function addTicket(text) {
   } catch {
     flashMessage("That QR code is not from qrtx.", "warn");
     return false;
+  }
+  if (target) {
+    const want = WANTED[state.tab];
+    if (info.role !== want) {
+      dlog(`target: skipped a ${info.role} code, want ${want}`);
+      flashMessage(`That one doesn't ${want === "recv" ? "receive" : "send"}. Scan the ${OTHER_SIDE[state.tab]} side's code.`, "warn");
+      return false;
+    }
+    if (state.slots[0].status !== "empty" && state.slots[0].status !== "error") return false;
+    state.slots[0] = { ...emptySlot(), ticket: text, info, status: "busy", label: "connecting" };
+    stopScanner();
+    say("Connecting…");
+    connectSlot(0, text);
+    return true;
   }
   const existing = state.slots.findIndex((s) => s.info?.id === info.id);
   if (existing >= 0 && state.slots[existing].status !== "error") {
@@ -313,6 +363,11 @@ function errText(e) {
 
 async function maybePair() {
   const [a, b] = state.slots;
+  if (state.phase === "target") {
+    // the one we scanned on the send or recv tab: straight on to the transfer
+    if (a.status === "ok") direct(state.tab, state.tab === "send" ? composed() : undefined);
+    return;
+  }
   if (state.phase !== "collect") return;
   if (a.status !== "ok" || b.status !== "ok") {
     const one = state.slots.find((s) => s.status === "ok");
@@ -622,6 +677,21 @@ async function direct(role, items) {
 
 els.directRecv.addEventListener("click", () => direct("recv"));
 
+/** On the send or recv tab: scan the other side's code rather than show ours. */
+function scanTarget() {
+  if (busy() || state.tab === "scan" || (state.tab === "send" && !composed().length)) return;
+  state.run++; // a code we were showing is no more
+  state.hosting?.cancel();
+  state.hosting = state.code = null;
+  state.direct = true;
+  state.phase = "target";
+  say(`Point the camera at the ${OTHER_SIDE[state.tab]} side's QR code.`);
+  render();
+  startScanner();
+}
+
+els.composeScan.addEventListener("click", scanTarget);
+
 // ---------- showing our own code ----------
 
 /** Be a device ourselves: send `items`, or receive if there are none. */
@@ -808,6 +878,8 @@ function detectWasm(video) {
 function restart() {
   // there's no undoing half an introduction or transfer; this drops all connections
   if (busy()) return location.reload();
+  if (state.direct) stopScanner();
+  state.direct = false;
   state.run++;
   state.hosting?.cancel();
   state.hosting = state.code = null;
@@ -871,7 +943,7 @@ els.home.addEventListener("click", (ev) => {
 });
 
 els.tabs.forEach((el) => el.addEventListener("click", () => setTab(el.dataset.tab)));
-els.scan.addEventListener("click", startScanner);
+els.scan.addEventListener("click", () => (state.tab === "recv" && state.phase === "hosting" ? scanTarget() : startScanner()));
 els.stopScan.addEventListener("click", stopScanner);
 els.restart.addEventListener("click", restart);
 // ---------- relay ----------

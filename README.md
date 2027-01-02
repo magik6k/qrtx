@@ -31,8 +31,8 @@ curl -fsSL https://qrtx.lol/recv | sh                      # receiver
 
 **In a browser:** [qrtx.lol/#send](https://qrtx.lol/#send) and
 [qrtx.lol/#recv](https://qrtx.lol/#recv) show a QR code too, and pair with the
-commands above or with another browser. Or scan just one code, and the page
-offers to be the other side itself.
+commands above or with another browser. Or they scan the other side's code and
+go straight there: photos from your phone to `qrtx recv` on a computer, say.
 
 **Install** and use it for anything else:
 

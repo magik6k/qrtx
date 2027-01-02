@@ -281,6 +281,8 @@ a.button { flex: 1; text-align: center; text-decoration: none; }
 :focus-visible { outline: 3px solid var(--p8); outline-offset: 2px; }
 
 #direct-recv { width: 100%; margin-top: 10px; }
+/* the other way to do it, on a row of its own */
+.actions .alt { flex-basis: 100%; order: 1; }
 
 /* this page showing a code; black on white, so it scans */
 #host-alt { margin-bottom: 12px; }

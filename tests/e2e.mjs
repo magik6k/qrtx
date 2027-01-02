@@ -550,6 +550,55 @@ async function phoneSendScenario(site) {
   log("ok: both files on disk and identical, receiver exited 0");
 }
 
+async function sendScanScenario(site) {
+  log("== send tab: pick photos, scan the code of `qrtx recv` (a sender's first: turned down), sent straight there");
+  const dir = path.join(tmp, "send-scan"), out = path.join(dir, "out");
+  mkdirSync(dir);
+  const files = { "IMG_0001.jpg": randomBytes(2_000_000), "IMG_0002.heic": randomBytes(300_000) };
+  for (const [n, b] of Object.entries(files)) writeFileSync(path.join(dir, n), b);
+  const wrong = await startDevice("e2e-sender", ["send", path.join(dir, "IMG_0002.heic")], site);
+  const pc = await startDevice("e2e-pc", ["recv", out + "/"], site);
+  const video = path.join(tmp, "send-scan.y4m");
+  writeY4m(video, [wrong.qr, pc.qr]);
+  const chrome = await openTab(site, "send", video);
+  const { root } = await chrome.send("DOM.getDocument");
+  const { nodeId } = await chrome.send("DOM.querySelector", { nodeId: root.nodeId, selector: "#files" });
+  await chrome.send("DOM.setFileInputFiles", { nodeId, files: Object.keys(files).map((n) => path.join(dir, n)) });
+  await clickWhenReady(chrome, "#compose-scan");
+  await waitPhase(chrome, "done");
+  const skipped = await chrome.evaluate("document.querySelector('#diag-log').textContent.includes('skipped a send code')");
+  chrome.close();
+  wrong.proc.kill("SIGINT");
+  const code = await withTimeout(pc.exited, 15_000, "receiver exit");
+  if (code !== 0) throw new Error(`receiver exited ${code}\n${pc.stderr}`);
+  for (const [n, b] of Object.entries(files)) if (!readFileSync(path.join(out, n)).equals(b)) throw new Error(`${n} differs on disk`);
+  if (!skipped) throw new Error("the sender's code wasn't turned down");
+  log("ok: the sender's code turned down, both files on disk and identical, receiver exited 0");
+}
+
+async function recvScanScenario(site) {
+  log("== recv tab: scan the code of `qrtx send` instead of showing ours");
+  const dir = path.join(tmp, "recv-scan");
+  mkdirSync(dir);
+  const payload = randomBytes(1_200_000);
+  writeFileSync(path.join(dir, "clip.mp4"), payload);
+  const pc = await startDevice("e2e-pc", ["send", path.join(dir, "clip.mp4")], site);
+  const video = path.join(tmp, "recv-scan.y4m");
+  writeY4m(video, [pc.qr]);
+  const chrome = await openTab(site, "recv", video);
+  // showing our own code first, like a person arriving there would see
+  await withTimeout((async () => { while (!(await chrome.evaluate("!!window.qrtx.state.code"))) await sleep(150); })(), 30_000, "our code");
+  await clickWhenReady(chrome, "#scan");
+  await waitPhase(chrome, "done");
+  const got = JSON.parse(await chrome.evaluate(`(async () => JSON.stringify(await Promise.all(window.qrtx.state.received.map(async (r) =>
+    [r.path, [...new Uint8Array(await crypto.subtle.digest("SHA-256", await r.file.arrayBuffer()))].map((b) => b.toString(16).padStart(2, "0")).join("")]))))()`));
+  chrome.close();
+  if (got.length !== 1 || got[0][0] !== "clip.mp4" || got[0][1] !== sha(payload)) throw new Error(`received ${JSON.stringify(got)}`);
+  const code = await withTimeout(pc.exited, 15_000, "sender exit");
+  if (code !== 0) throw new Error(`sender exited ${code}\n${pc.stderr}`);
+  log("ok: the file arrived identical in the browser, sender exited 0");
+}
+
 async function pipeCompatScenario(site) {
   log("== send/recv with a plain pipe on the other side (single file), and a refused multi-file send");
   const dir = path.join(tmp, "compat");
@@ -746,8 +795,8 @@ async function connectScenario(site) {
 // ---------- the page as a sender/receiver with its own code ----------
 
 /** Opens the page on its send or receive tab. */
-async function openTab(site, tab) {
-  const chrome = await startChrome(null);
+async function openTab(site, tab, video = null) {
+  const chrome = await startChrome(video);
   await chrome.send("Page.navigate", { url: `${site}#${tab}` });
   await withTimeout((async () => {
     while ((await chrome.evaluate("window.qrtx?.state.tab").catch(() => null)) !== tab) await sleep(100);
@@ -945,6 +994,7 @@ const scenarios = {
   relay: relayScenario,
   compat: pipeCompatScenario,
   files: filesScenario, "phone-recv": phoneRecvScenario, "phone-send": phoneSendScenario,
+  "send-scan": sendScanScenario, "recv-scan": recvScanScenario,
   curl: curlScenario, tcp: tcpScenario, pipe: pipeScenario, roles: wrongRolesScenario,
   ssh: sshScenario, hup: hangupScenario, scripts: scriptsScenario,
 };

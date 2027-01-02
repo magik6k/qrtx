@@ -90,7 +90,7 @@
       <li>QR code = endpoint key + relay + one-time secret, in the URL <code>#fragment</code> (never sent to the server)</li>
       <li>phone runs iroh (wasm), dials each computer, proves it saw the code with the secret</li>
       <li>computers connect directly, NAT hole-punched, relay as fallback; each accepts only the introduced key</li>
-      <li>or a browser is one of the ends: <a href="../#send">send</a> / <a href="../#recv">receive</a> text and files right here (relayed, still end-to-end encrypted)</li>
+      <li>or a browser is one of the ends: <a href="../#send">send</a> / <a href="../#recv">receive</a> text and files right here, showing its own code or scanning the other side's (relayed, still end-to-end encrypted)</li>
       <li>this site is static files</li>
       <li>no direct path? the tunnel goes through a relay: the qrtx relay (1 GB per transfer, 10 GB per IP per day); n0's public ones, which throttle after the first MB, only if it can't be reached. Your own: the relay setting on the <a href="../#scan">introduce</a> page, or <code>--relay</code> (<a href="../cli/#relays">cli</a>)</li>
     </ul>
